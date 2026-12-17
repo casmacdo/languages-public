@@ -1,0 +1,33 @@
+[package]
+name = "french-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "french-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "languages"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+blake3.workspace = true
+chrono = { version = "0.4", features = ["clock", "serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+fsrs = "5"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rss = "2"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tutor_core = { package = "core", path = "../core" }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,3 @@
+USER_PASSPHRASE=replace-with-strong-passphrase
+TOKEN_SIGNING_SECRET=replace-with-at-least-32-byte-random-secret
+INGEST_API_KEY=replace-with-strong-ingest-bearer-key

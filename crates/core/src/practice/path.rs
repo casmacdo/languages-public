@@ -1,0 +1,676 @@
+use crate::curriculum_graph::embedded_lexeme_skill_links;
+use crate::models::{CefrBand, TaskSequence};
+use crate::practice::grader::strip_accents;
+use crate::practice::PracticeCurriculum;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+/// Normalizes text for deterministic matching: lowercase, no accents, tokens separated by spaces.
+pub fn normalize_key(text: &str) -> String {
+    let lowered = strip_accents(text).to_lowercase();
+    let mut out = String::with_capacity(lowered.len());
+    let mut pending_space = false;
+    for ch in lowered.chars() {
+        if ch.is_alphanumeric() || ch == '\'' {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(ch);
+        } else {
+            pending_space = true;
+        }
+    }
+    out
+}
+
+fn key_tokens(text: &str) -> Vec<String> {
+    normalize_key(text)
+        .replace('\'', " ")
+        .split_whitespace()
+        .filter(|token| token.chars().any(|c| c.is_alphabetic()))
+        .map(str::to_string)
+        .collect()
+}
+
+fn meaningful_tokens(text: &str) -> HashSet<String> {
+    const STOP: &[&str] = &[
+        "le", "la", "les", "un", "une", "des", "de", "du", "au", "aux", "et", "a", "en", "pour",
+        "sur", "son", "sa", "ses", "mon", "ma", "mes", "d", "l", "que", "qui", "ce", "cette",
+        "ces", "dans", "avec", "par", "ne", "se", "me", "te", "nous", "vous", "ils", "elles",
+        "est", "sont", "the", "of", "and",
+    ];
+    key_tokens(text)
+        .into_iter()
+        .filter(|token| token.len() >= 2 && !STOP.contains(&token.as_str()))
+        .collect()
+}
+
+fn band_rank(band: CefrBand) -> u8 {
+    match band {
+        CefrBand::A1 => 1,
+        CefrBand::A2 => 2,
+        CefrBand::B1 => 3,
+        CefrBand::B2 => 4,
+        CefrBand::C1 => 5,
+        CefrBand::C2 => 6,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequenceSkillLink {
+    pub sequence_id: String,
+    pub skill_id: String,
+    pub objective_id: String,
+    pub confidence: f64,
+    pub match_source: String,
+}
+
+#[derive(Debug, Clone)]
+struct SkillRef {
+    id: String,
+    band: CefrBand,
+    normalized_ref: String,
+    ref_tokens: HashSet<String>,
+}
+
+fn phase_sequence_number(id: &str) -> Option<&str> {
+    id.strip_prefix("seq_francium_phase2_seq_")
+        .filter(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Deterministically maps every Francium/corpus task sequence to practice skill and
+/// objective IDs using its source reference. Unmatched sequences fall back to the
+/// closest-band practice skill so no sequence is orphaned.
+pub fn link_sequences_to_skills(
+    curriculum: &PracticeCurriculum,
+    sequences: &[TaskSequence],
+) -> Vec<SequenceSkillLink> {
+    let skill_refs: Vec<SkillRef> = curriculum
+        .skills
+        .iter()
+        .map(|skill| {
+            let reference = skill.source.francium_ref.clone().unwrap_or_default();
+            SkillRef {
+                id: skill.id.clone(),
+                band: skill.cefr_band,
+                ref_tokens: meaningful_tokens(&reference),
+                normalized_ref: normalize_key(&format!(
+                    "{reference} {} {}",
+                    skill.title, skill.short_label
+                )),
+            }
+        })
+        .collect();
+
+    let mut links: Vec<SequenceSkillLink> = Vec::new();
+    for seq in sequences {
+        let normalized_title = normalize_key(&seq.title);
+        let title_tokens = meaningful_tokens(&seq.title);
+        let phase_num = phase_sequence_number(&seq.id);
+        let mut matched = false;
+        for skill in &skill_refs {
+            let mut base: Option<(f64, &'static str)> = None;
+            if let Some(num) = phase_num {
+                if skill
+                    .normalized_ref
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .any(|pair| pair[0] == "sequence" && pair[1] == num)
+                {
+                    base = Some((0.95, "sequence_ref"));
+                }
+            }
+            if base.is_none()
+                && normalized_title.len() >= 3
+                && skill.normalized_ref.contains(&normalized_title)
+            {
+                base = Some((0.9, "title_ref"));
+            }
+            if base.is_none() && title_tokens.len() >= 2 {
+                let shared = title_tokens.intersection(&skill.ref_tokens).count();
+                let ratio = shared as f64 / title_tokens.len() as f64;
+                if shared == title_tokens.len() {
+                    base = Some((0.85, "token_ref"));
+                } else if shared >= 2 && ratio >= 0.75 {
+                    base = Some((0.78, "token_ref"));
+                }
+            }
+            if let Some((base_confidence, source)) = base {
+                let distance = band_rank(seq.cefr_band).abs_diff(band_rank(skill.band)) as f64;
+                // Longer titles are more specific when several sequence titles appear
+                // inside the same source reference (e.g. "Mieux manger sur le campus"
+                // over "Le campus").
+                let title_words = normalized_title.split_whitespace().count().min(8) as f64;
+                let specificity = title_words * 0.005;
+                let confidence = (base_confidence + specificity - distance * 0.02).clamp(0.5, 0.99);
+                links.push(SequenceSkillLink {
+                    sequence_id: seq.id.clone(),
+                    skill_id: skill.id.clone(),
+                    objective_id: format!("skill.{}", skill.id),
+                    confidence,
+                    match_source: source.to_string(),
+                });
+                matched = true;
+            }
+        }
+        if !matched {
+            let fallback = skill_refs
+                .iter()
+                .min_by(|a, b| {
+                    let da = band_rank(seq.cefr_band).abs_diff(band_rank(a.band));
+                    let db = band_rank(seq.cefr_band).abs_diff(band_rank(b.band));
+                    let oa = title_tokens.intersection(&a.ref_tokens).count();
+                    let ob = title_tokens.intersection(&b.ref_tokens).count();
+                    da.cmp(&db)
+                        .then_with(|| ob.cmp(&oa))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .or_else(|| skill_refs.first());
+            if let Some(skill) = fallback {
+                let distance = band_rank(seq.cefr_band).abs_diff(band_rank(skill.band)) as f64;
+                links.push(SequenceSkillLink {
+                    sequence_id: seq.id.clone(),
+                    skill_id: skill.id.clone(),
+                    objective_id: format!("skill.{}", skill.id),
+                    confidence: (0.2 - distance * 0.02).max(0.05),
+                    match_source: "band_fallback".to_string(),
+                });
+            }
+        }
+    }
+    links.sort_by(|a, b| {
+        a.sequence_id
+            .cmp(&b.sequence_id)
+            .then_with(|| b.confidence.total_cmp(&a.confidence))
+            .then_with(|| a.skill_id.cmp(&b.skill_id))
+    });
+    links.dedup_by(|a, b| a.sequence_id == b.sequence_id && a.skill_id == b.skill_id);
+    links
+}
+
+pub fn best_sequence_for_skill<'a>(
+    links: &'a [SequenceSkillLink],
+    skill_id: &str,
+) -> Option<&'a SequenceSkillLink> {
+    links
+        .iter()
+        .filter(|link| link.skill_id == skill_id)
+        .max_by(|a, b| {
+            a.confidence
+                .total_cmp(&b.confidence)
+                .then_with(|| b.sequence_id.cmp(&a.sequence_id))
+        })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ContentTags {
+    #[serde(default)]
+    pub topic_tags: Vec<String>,
+    #[serde(default)]
+    pub skill_ids: Vec<String>,
+    #[serde(default)]
+    pub objective_ids: Vec<String>,
+    #[serde(default)]
+    pub lexeme_tags: Vec<String>,
+}
+
+fn topic_keywords(topic: &str) -> Vec<String> {
+    let key = normalize_key(topic);
+    let mut keywords: Vec<&str> = vec![];
+    if key.contains("econom")
+        || key.contains("market")
+        || key.contains("financ")
+        || key.contains("bank")
+    {
+        keywords.extend([
+            "marche",
+            "marches",
+            "bourse",
+            "action",
+            "actions",
+            "investissement",
+            "investisseur",
+            "finance",
+            "banque",
+            "taux",
+            "economie",
+            "economique",
+            "placement",
+            "portefeuille",
+            "credit",
+            "inflation",
+            "budget",
+            "argent",
+            "entreprise",
+            "benefice",
+            "benefices",
+        ]);
+    }
+    if key.contains("sustain") || key.contains("environ") || key.contains("climat") {
+        keywords.extend([
+            "durable",
+            "durabilite",
+            "climat",
+            "carbone",
+            "decarbon",
+            "transition",
+            "energie",
+            "energetique",
+            "solaire",
+            "eolien",
+            "recycl",
+            "environnement",
+            "soutenab",
+            "planete",
+        ]);
+    }
+    if key.contains("urban")
+        || key.contains("city")
+        || key.contains("ville")
+        || key.contains("transport")
+    {
+        keywords.extend([
+            "ville",
+            "villes",
+            "urbain",
+            "urbaine",
+            "urbanisme",
+            "municipal",
+            "municipale",
+            "quartier",
+            "transport",
+            "logement",
+            "amenagement",
+            "infrastructure",
+            "rue",
+            "metropolitain",
+        ]);
+    }
+    if key.contains("infra")
+        || key.contains("progress")
+        || key.contains("technolog")
+        || key.contains("innovation")
+    {
+        keywords.extend([
+            "infrastructure",
+            "numerique",
+            "technologie",
+            "technologique",
+            "blockchain",
+            "aluminium",
+            "metal",
+            "metaux",
+            "transition",
+            "energie",
+            "innovation",
+            "donnees",
+            "reseau",
+            "ia",
+            "intelligence",
+            "numérique",
+        ]);
+    }
+    if key.contains("sport") || key.contains("hockey") {
+        keywords.extend([
+            "sport",
+            "sports",
+            "hockey",
+            "match",
+            "equipe",
+            "athlete",
+            "entrainement",
+            "course",
+            "champion",
+            "ligue",
+            "joueur",
+            "joueurs",
+            "victoire",
+        ]);
+    }
+    if key.contains("cycl") || key.contains("velo") || key.contains("bike") {
+        keywords.extend([
+            "velo",
+            "velos",
+            "cyclisme",
+            "cycliste",
+            "cyclistes",
+            "peloton",
+            "pedaler",
+            "cote",
+            "montagne",
+            "rouler",
+            "sortie",
+            "mont royal",
+            "camilien",
+            "physio",
+        ]);
+    }
+    if key.contains("conversation") || key.contains("everyday") || key.contains("quotidien") {
+        keywords.extend([
+            "quotidien",
+            "conversation",
+            "jaser",
+            "entrevue",
+            "parler",
+            "discuter",
+            "matin",
+            "semaine",
+            "routine",
+            "vie",
+            "jour",
+        ]);
+    }
+    for token in key.split_whitespace() {
+        if token.len() >= 4 && !keywords.contains(&token) {
+            keywords.push(token);
+        }
+    }
+    keywords.into_iter().map(str::to_string).collect()
+}
+
+fn contains_phrase(haystack: &str, needle: &str) -> bool {
+    let needle = normalize_key(needle);
+    if needle.is_empty() {
+        return false;
+    }
+    format!(" {haystack} ").contains(&format!(" {needle} "))
+        || (needle.len() >= 5 && haystack.contains(&needle))
+}
+
+/// Returns the learner's profile topics that the text touches, using lightweight
+/// deterministic topic keywords (no model calls or stored learner data).
+pub fn topic_tags_for_text(text: &str, profile_topics: &[String]) -> Vec<String> {
+    let normalized = normalize_key(text);
+    let haystack = format!(" {normalized} ");
+    let mut tags = Vec::new();
+    for topic in profile_topics {
+        if tags.contains(topic) {
+            continue;
+        }
+        if topic_keywords(topic)
+            .iter()
+            .any(|keyword| contains_phrase(&haystack, keyword))
+        {
+            tags.push(topic.clone());
+        }
+    }
+    tags
+}
+
+fn lexeme_matches_token(token: &str, lexeme: &str) -> bool {
+    if token.chars().count() < 3 || lexeme.chars().count() < 3 {
+        return false;
+    }
+    if token == lexeme {
+        return true;
+    }
+    let stem = |s: &str| {
+        let mut value = s.to_string();
+        for suffix in ["eaux", "aux", "es", "s", "x"] {
+            if value.len() > suffix.len() + 3 && value.ends_with(suffix) {
+                value.truncate(value.len() - suffix.len());
+                break;
+            }
+        }
+        value
+    };
+    let a = stem(token);
+    let b = stem(lexeme);
+    a.chars().count() >= 4 && a == b
+}
+
+/// Graph lexemes or expressions appearing in a text, deterministic and duplicate-free.
+pub fn lexeme_tags_for_text(text: &str, lexemes: &[String]) -> Vec<String> {
+    let normalized = normalize_key(text);
+    let word_source = normalized.replace('\'', " ");
+    let raw_tokens: Vec<&str> = word_source
+        .split_whitespace()
+        .filter(|token| token.len() >= 3)
+        .collect();
+    let mut tags = Vec::new();
+    let padded = format!(" {normalized} ");
+    for lexeme in lexemes {
+        let normalized_lexeme = normalize_key(lexeme);
+        if normalized_lexeme.is_empty() || tags.iter().any(|tag| tag == lexeme) {
+            continue;
+        }
+        let matched = if normalized_lexeme.contains(' ') {
+            padded.contains(&format!(" {normalized_lexeme} "))
+        } else {
+            raw_tokens
+                .iter()
+                .any(|token| lexeme_matches_token(token, &normalized_lexeme))
+        };
+        if matched {
+            tags.push(lexeme.clone());
+        }
+    }
+    tags
+}
+
+/// Annotates a reading or clip with profile topic tags and matching embedded graph
+/// lexemes/skills/objectives. Used to rank content by interests and current objectives.
+pub fn annotate_content_with_graph(
+    title: &str,
+    text: &str,
+    profile_topics: &[String],
+) -> ContentTags {
+    let combined = format!("{title} {text}");
+    let topic_tags = topic_tags_for_text(&combined, profile_topics);
+    let graph_links: Vec<(&str, &[&str])> = embedded_lexeme_skill_links().collect();
+    let lexemes: Vec<String> = graph_links
+        .iter()
+        .map(|(title, _)| (*title).to_string())
+        .collect();
+    let mut lexeme_tags = lexeme_tags_for_text(&combined, &lexemes);
+    lexeme_tags.sort_by_key(|tag| {
+        graph_links
+            .iter()
+            .find(|(title, _)| *title == tag)
+            .and_then(|(_, skills)| skills.first().copied())
+            .unwrap_or("")
+            .to_string()
+    });
+    let matched_norm: HashSet<String> = lexeme_tags.iter().map(|tag| normalize_key(tag)).collect();
+    let mut skill_ids: Vec<String> = Vec::new();
+    for (lexeme_title, skills) in &graph_links {
+        if matched_norm.contains(&normalize_key(lexeme_title)) {
+            for skill in *skills {
+                if !skill_ids.iter().any(|existing| existing == skill) {
+                    skill_ids.push((*skill).to_string());
+                }
+            }
+        }
+    }
+    let objective_ids = skill_ids.iter().map(|id| format!("skill.{id}")).collect();
+    ContentTags {
+        topic_tags,
+        skill_ids,
+        objective_ids,
+        lexeme_tags,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ListeningCandidate {
+    pub clip_id: String,
+    pub band: String,
+    pub feed_name: String,
+    pub source_title: String,
+    pub transcript: String,
+    pub wpm: f64,
+    #[serde(default)]
+    pub due: bool,
+    #[serde(default)]
+    pub tags: ContentTags,
+}
+
+fn topic_matches(tags: &[String], profile_topics: &[String]) -> usize {
+    let wanted: HashSet<String> = profile_topics.iter().map(|t| normalize_key(t)).collect();
+    tags.iter()
+        .filter(|tag| wanted.contains(&normalize_key(tag)))
+        .count()
+}
+
+/// Ranks listening candidates by due status, profile topics, current skill lexemes and
+/// feed diversity. Returns candidate indices in deterministic preference order.
+pub fn rank_listening_candidates(
+    candidates: &[ListeningCandidate],
+    profile_topics: &[String],
+    skill_lexemes: &[String],
+    recent_feeds: &[String],
+    current_skill_id: &str,
+) -> Vec<usize> {
+    let recent_norm: Vec<String> = recent_feeds.iter().map(|f| normalize_key(f)).collect();
+    let skill_norm: Vec<String> = skill_lexemes.iter().map(|l| normalize_key(l)).collect();
+    let mut scored: Vec<(usize, f64, bool, f64, String)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let due_bonus = if candidate.due { 1_000.0 } else { 0.0 };
+            let topic_score =
+                topic_matches(&candidate.tags.topic_tags, profile_topics) as f64 * 12.0;
+            let text_topic_score = topic_tags_for_text(
+                &format!(
+                    "{} {} {}",
+                    candidate.feed_name, candidate.source_title, candidate.transcript
+                ),
+                profile_topics,
+            )
+            .len() as f64
+                * 3.0;
+            let lexeme_tags: Vec<String> = candidate
+                .tags
+                .lexeme_tags
+                .iter()
+                .map(|l| normalize_key(l))
+                .collect();
+            let lexeme_score = skill_norm
+                .iter()
+                .filter(|lexeme| lexeme_tags.iter().any(|tag| tag == *lexeme))
+                .count() as f64
+                * 4.0;
+            let skill_bonus = if !current_skill_id.is_empty()
+                && candidate
+                    .tags
+                    .skill_ids
+                    .iter()
+                    .any(|skill| skill == current_skill_id)
+            {
+                6.0
+            } else {
+                0.0
+            };
+            let feed_key = normalize_key(&candidate.feed_name);
+            let repeat_count = recent_norm
+                .iter()
+                .filter(|feed| **feed == feed_key)
+                .count()
+                .min(2) as f64;
+            let feed_penalty = repeat_count * 8.0;
+            let score = due_bonus + topic_score + text_topic_score + lexeme_score + skill_bonus
+                - feed_penalty;
+            (
+                index,
+                score,
+                candidate.due,
+                candidate.wpm,
+                candidate.clip_id.clone(),
+            )
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.total_cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    scored.into_iter().map(|(index, ..)| index).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecallKind {
+    ContentRecall,
+    ComprehensionRecall,
+    SavedPhrase,
+    ChatFocus,
+    PracticeReview,
+}
+
+impl RecallKind {
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::ContentRecall => 0,
+            Self::ComprehensionRecall => 1,
+            Self::SavedPhrase => 2,
+            Self::ChatFocus => 3,
+            Self::PracticeReview => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallQueueItem {
+    pub id: String,
+    pub kind: RecallKind,
+    pub due_at: String,
+    pub title: String,
+    pub skill_id: Option<String>,
+    pub source_id: Option<String>,
+}
+
+/// Deduplicates by id and orders due recall items by due time then kind priority.
+pub fn order_recall_queue(items: Vec<RecallQueueItem>) -> Vec<RecallQueueItem> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut unique: Vec<RecallQueueItem> = Vec::new();
+    let mut sorted = items;
+    sorted.sort_by(|a, b| {
+        a.due_at
+            .cmp(&b.due_at)
+            .then_with(|| a.kind.priority().cmp(&b.kind.priority()))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for item in sorted {
+        if seen.insert(item.id.clone()) {
+            unique.push(item);
+        }
+    }
+    unique
+}
+
+/// Returns lexeme labels for a skill ordered by gap priority for recall target selection.
+pub fn focus_lexeme_titles(lexeme_rows: &[(String, f64, f64)], limit: usize) -> Vec<String> {
+    let mut rows: Vec<(String, f64, f64)> = lexeme_rows.to_vec();
+    rows.sort_by(|a, b| {
+        b.2.total_cmp(&a.2)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut out = Vec::new();
+    for (title, _mastery, _priority) in rows {
+        if !title.trim().is_empty() && !out.contains(&title) {
+            out.push(title);
+        }
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// Unused helper retained for deterministic map lookups in tests and future ingestion.
+pub fn lexeme_map_by_skill() -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for (title, skills) in embedded_lexeme_skill_links() {
+        for skill in skills {
+            let entry = map.entry((*skill).to_string()).or_default();
+            if !entry.iter().any(|existing| existing == title) {
+                entry.push(title.to_string());
+            }
+        }
+    }
+    map
+}

@@ -1,0 +1,432 @@
+{
+  "episodes": [
+    {
+      "episode": 1,
+      "title": "Bonjour et présentation",
+      "cefr_band": "A2",
+      "qc_level": "qc3",
+      "situation": "Saluer une personne et se présenter dans un contexte québécois.",
+      "par_ici_ref": "Public public demo fixture",
+      "francium_ref": null
+    },
+    {
+      "episode": 2,
+      "title": "Demander poliment",
+      "cefr_band": "A2",
+      "qc_level": "qc3",
+      "situation": "Transformer une phrase en question polie avec « Est-ce que ».",
+      "par_ici_ref": "Public public demo fixture",
+      "francium_ref": null
+    }
+  ],
+  "skills": [
+    {
+      "id": "demo_greetings",
+      "episode": 1,
+      "order_in_episode": 1,
+      "title": "Saluer et se présenter",
+      "short_label": "Salutations",
+      "cefr_band": "A2",
+      "qc_level": "qc3",
+      "one_sentence_rule": "Use « Bonjour » to greet someone and « Je m'appelle… » to introduce yourself.",
+      "contrasting_examples": [
+        {
+          "french": "Bonjour, je m'appelle Camille.",
+          "highlight": "je m'appelle",
+          "gloss_en": "Hello, my name is Camille."
+        },
+        {
+          "french": "Salut, moi c'est Léo.",
+          "highlight": "moi c'est",
+          "gloss_en": "Hi, I'm Léo (informal)."
+        }
+      ],
+      "help_bullets": [
+        "Original demo skill for the public repository.",
+        "Uses the same exercise schema as a full private practice pack."
+      ],
+      "source": {
+        "par_ici_episode": 1,
+        "par_ici_title": "Public public demo fixture",
+        "par_ici_objectives": [
+          "Greet someone",
+          "Introduce yourself"
+        ],
+        "par_ici_ref": "Public public demo fixture",
+        "francium_ref": null,
+        "attribution": "Original demo content (MIT)"
+      },
+      "vocab_audio": [],
+      "authentic_media_urls": [],
+      "exercises": [
+        {
+          "id": "demo_greetings_01",
+          "skill_id": "demo_greetings",
+          "stage": "supported",
+          "kind": "choice_then_type",
+          "origin": "practice_variation",
+          "source_note": "Public public demo fixture",
+          "pattern_group": "saluer_vous",
+          "prompt": "Choose the polite greeting for a professor.",
+          "prompt_fr": "Choisissez la salutation polie pour un professeur.",
+          "sentence_before": "Bonjour, comment ",
+          "sentence_after": " ?",
+          "cue": null,
+          "hint": "Use the polite « vous » form.",
+          "hint_fr": "Utilisez la forme polie « vous ».",
+          "choices": [
+            "allez-vous",
+            "vas-tu",
+            "ça va",
+            "tu vas"
+          ],
+          "accepted": [
+            "allez-vous"
+          ],
+          "quebec_accepted": [],
+          "accent_policy": "lenient_minor",
+          "diagnostics": [
+            {
+              "wrong_patterns": [
+                "vas-tu",
+                "ça va",
+                "tu vas"
+              ],
+              "reason": "With « vous », use « allez-vous ».",
+              "category": "register_mismatch"
+            }
+          ],
+          "default_error_category": "register_mismatch",
+          "calendar_id": null,
+          "open_criteria": [],
+          "model_answer": null,
+          "model_answer_origin": null,
+          "prompt_audio": null,
+          "answer_audio": null,
+          "task_type": "recognition",
+          "variant_id": "demo_greetings_01",
+          "feature_tag": "saluer_vous",
+          "required_register": null,
+          "required_time_forms": [],
+          "target_markers": []
+        },
+        {
+          "id": "demo_greetings_02",
+          "skill_id": "demo_greetings",
+          "stage": "guided_typing",
+          "kind": "fill_blank",
+          "origin": "practice_variation",
+          "source_note": "Public public demo fixture",
+          "pattern_group": "demo_intro",
+          "prompt": "Complete the introduction with the correct subject pronoun.",
+          "prompt_fr": "Complétez la présentation avec le bon pronom sujet.",
+          "sentence_before": "",
+          "sentence_after": " m'appelle Camille.",
+          "cue": null,
+          "hint": "Start with a capital letter.",
+          "hint_fr": "Commencez par une majuscule.",
+          "choices": [],
+          "accepted": [
+            "Je"
+          ],
+          "quebec_accepted": [],
+          "accent_policy": "lenient_minor",
+          "diagnostics": [],
+          "default_error_category": "lexical_gap",
+          "calendar_id": null,
+          "open_criteria": [],
+          "model_answer": null,
+          "model_answer_origin": null,
+          "prompt_audio": null,
+          "answer_audio": null,
+          "task_type": "short_typed_recall",
+          "variant_id": "demo_greetings_02",
+          "feature_tag": "demo_intro",
+          "required_register": null,
+          "required_time_forms": [],
+          "target_markers": []
+        },
+        {
+          "id": "demo_greetings_03",
+          "skill_id": "demo_greetings",
+          "stage": "fresh_production",
+          "kind": "short_answer",
+          "origin": "practice_variation",
+          "source_note": "Public public demo fixture",
+          "pattern_group": "demo_intro_sentence",
+          "prompt": "Introduce yourself in one sentence.",
+          "prompt_fr": "Présentez-vous en une phrase.",
+          "sentence_before": null,
+          "sentence_after": null,
+          "cue": null,
+          "hint": "Use « Je m'appelle… ».",
+          "hint_fr": "Utilisez « Je m'appelle… ».",
+          "choices": [],
+          "accepted": [
+            "Bonjour, je m'appelle Camille.",
+            "Je m'appelle Camille et j'habite à Montréal.",
+            "Salut, je m'appelle Camille."
+          ],
+          "quebec_accepted": [
+            {
+              "text": "Allo, je m'appelle Camille.",
+              "register_note": "Courant au Québec"
+            }
+          ],
+          "accent_policy": "lenient_minor",
+          "diagnostics": [],
+          "default_error_category": "word_order",
+          "calendar_id": null,
+          "open_criteria": [],
+          "model_answer": null,
+          "model_answer_origin": null,
+          "prompt_audio": null,
+          "answer_audio": null,
+          "task_type": "independent_sentence",
+          "variant_id": "demo_greetings_03",
+          "feature_tag": "demo_intro_sentence",
+          "required_register": null,
+          "required_time_forms": [],
+          "target_markers": [
+            "appelle",
+            "camille"
+          ]
+        },
+        {
+          "id": "demo_greetings_04",
+          "skill_id": "demo_greetings",
+          "stage": "fresh_production",
+          "kind": "short_answer",
+          "origin": "practice_variation",
+          "source_note": "Public public demo fixture",
+          "pattern_group": "demo_where_sentence",
+          "prompt": "Say where you live in one sentence.",
+          "prompt_fr": "Dites où vous habitez en une phrase.",
+          "sentence_before": null,
+          "sentence_after": null,
+          "cue": null,
+          "hint": "Use « J'habite à… ».",
+          "hint_fr": "Utilisez « J'habite à… ».",
+          "choices": [],
+          "accepted": [
+            "J'habite à Montréal.",
+            "J'habite à Québec.",
+            "J'habite à Sherbrooke."
+          ],
+          "quebec_accepted": [],
+          "accent_policy": "lenient_minor",
+          "diagnostics": [],
+          "default_error_category": "lexical_gap",
+          "calendar_id": null,
+          "open_criteria": [],
+          "model_answer": null,
+          "model_answer_origin": null,
+          "prompt_audio": null,
+          "answer_audio": null,
+          "task_type": "independent_sentence",
+          "variant_id": "demo_greetings_04",
+          "feature_tag": "demo_where_sentence",
+          "required_register": null,
+          "required_time_forms": [],
+          "target_markers": [
+            "habite"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "demo_polite_questions",
+      "episode": 2,
+      "order_in_episode": 1,
+      "title": "Poser une question polie",
+      "short_label": "Questions",
+      "cefr_band": "A2",
+      "qc_level": "qc3",
+      "one_sentence_rule": "Place « Est-ce que » before a statement to turn it into a polite question.",
+      "contrasting_examples": [
+        {
+          "french": "Est-ce que vous avez un plan de cours ?",
+          "highlight": "Est-ce que",
+          "gloss_en": "Do you have a syllabus?"
+        },
+        {
+          "french": "Vous avez un plan de cours ?",
+          "highlight": "Vous avez",
+          "gloss_en": "You have a syllabus? (spoken intonation)"
+        }
+      ],
+      "help_bullets": [
+        "Original demo skill for the public repository.",
+        "Demonstrates guided transforms and independent sentence production."
+      ],
+      "source": {
+        "par_ici_episode": 2,
+        "par_ici_title": "Public public demo fixture",
+        "par_ici_objectives": [
+          "Form polite questions"
+        ],
+        "par_ici_ref": "Public public demo fixture",
+        "francium_ref": null,
+        "attribution": "Original demo content (MIT)"
+      },
+      "vocab_audio": [],
+      "authentic_media_urls": [],
+      "exercises": [
+        {
+          "id": "demo_polite_01",
+          "skill_id": "demo_polite_questions",
+          "stage": "guided_typing",
+          "kind": "transform",
+          "origin": "practice_variation",
+          "source_note": "Public public demo fixture",
+          "pattern_group": "demo_est_ce_que",
+          "prompt": "Turn the sentence into a question with « Est-ce que ».",
+          "prompt_fr": "Transformez la phrase en question avec « Est-ce que ».",
+          "sentence_before": null,
+          "sentence_after": null,
+          "cue": "Vous avez un plan de cours.",
+          "hint": "Place « Est-ce que » at the beginning.",
+          "hint_fr": "Placez « Est-ce que » au début.",
+          "choices": [],
+          "accepted": [
+            "Est-ce que vous avez un plan de cours ?"
+          ],
+          "quebec_accepted": [],
+          "accent_policy": "lenient_minor",
+          "diagnostics": [],
+          "default_error_category": "word_order",
+          "calendar_id": null,
+          "open_criteria": [],
+          "model_answer": null,
+          "model_answer_origin": null,
+          "prompt_audio": null,
+          "answer_audio": null,
+          "task_type": "guided_transform",
+          "variant_id": "demo_polite_01",
+          "feature_tag": "demo_est_ce_que",
+          "required_register": null,
+          "required_time_forms": [],
+          "target_markers": []
+        },
+        {
+          "id": "demo_polite_02",
+          "skill_id": "demo_polite_questions",
+          "stage": "guided_typing",
+          "kind": "fill_blank",
+          "origin": "practice_variation",
+          "source_note": "Public public demo fixture",
+          "pattern_group": "demo_question_opener",
+          "prompt": "Complete the polite question.",
+          "prompt_fr": "Complétez la question polie.",
+          "sentence_before": "",
+          "sentence_after": " vous avez un plan de cours ?",
+          "cue": null,
+          "hint": "Use the three-part opener.",
+          "hint_fr": "Utilisez la formule d'ouverture en trois mots.",
+          "choices": [],
+          "accepted": [
+            "Est-ce que"
+          ],
+          "quebec_accepted": [],
+          "accent_policy": "lenient_minor",
+          "diagnostics": [],
+          "default_error_category": "word_order",
+          "calendar_id": null,
+          "open_criteria": [],
+          "model_answer": null,
+          "model_answer_origin": null,
+          "prompt_audio": null,
+          "answer_audio": null,
+          "task_type": "short_typed_recall",
+          "variant_id": "demo_polite_02",
+          "feature_tag": "demo_question_opener",
+          "required_register": null,
+          "required_time_forms": [],
+          "target_markers": []
+        },
+        {
+          "id": "demo_polite_03",
+          "skill_id": "demo_polite_questions",
+          "stage": "fresh_production",
+          "kind": "short_answer",
+          "origin": "practice_variation",
+          "source_note": "Public public demo fixture",
+          "pattern_group": "demo_ask_classmate",
+          "prompt": "Politely ask a classmate if they have a pen.",
+          "prompt_fr": "Demandez poliment à un camarade s'il a un stylo.",
+          "sentence_before": null,
+          "sentence_after": null,
+          "cue": null,
+          "hint": "Start with « Est-ce que » and keep the informal « tu ».",
+          "hint_fr": "Commencez par « Est-ce que » et gardez le « tu » informel.",
+          "choices": [],
+          "accepted": [
+            "Est-ce que tu as un stylo ?",
+            "Est-ce que tu as un crayon ?"
+          ],
+          "quebec_accepted": [],
+          "accent_policy": "lenient_minor",
+          "diagnostics": [],
+          "default_error_category": "register_mismatch",
+          "calendar_id": null,
+          "open_criteria": [],
+          "model_answer": null,
+          "model_answer_origin": null,
+          "prompt_audio": null,
+          "answer_audio": null,
+          "task_type": "independent_sentence",
+          "variant_id": "demo_polite_03",
+          "feature_tag": "demo_ask_classmate",
+          "required_register": null,
+          "required_time_forms": [],
+          "target_markers": [
+            "est-ce que",
+            "stylo"
+          ]
+        },
+        {
+          "id": "demo_polite_04",
+          "skill_id": "demo_polite_questions",
+          "stage": "fresh_production",
+          "kind": "short_answer",
+          "origin": "practice_variation",
+          "source_note": "Public public demo fixture",
+          "pattern_group": "demo_ask_professor",
+          "prompt": "Politely ask a professor for the time.",
+          "prompt_fr": "Demandez poliment l'heure à un professeur.",
+          "sentence_before": null,
+          "sentence_after": null,
+          "cue": null,
+          "hint": "Use the formal « vous » form and a polite ending.",
+          "hint_fr": "Utilisez la forme polie « vous » et une formule de politesse.",
+          "choices": [],
+          "accepted": [
+            "Est-ce que vous avez l'heure, s'il vous plaît ?",
+            "Est-ce que vous pouvez me donner l'heure, s'il vous plaît ?"
+          ],
+          "quebec_accepted": [],
+          "accent_policy": "lenient_minor",
+          "diagnostics": [],
+          "default_error_category": "register_mismatch",
+          "calendar_id": null,
+          "open_criteria": [],
+          "model_answer": null,
+          "model_answer_origin": null,
+          "prompt_audio": null,
+          "answer_audio": null,
+          "task_type": "independent_sentence",
+          "variant_id": "demo_polite_04",
+          "feature_tag": "demo_ask_professor",
+          "required_register": null,
+          "required_time_forms": [],
+          "target_markers": [
+            "est-ce que",
+            "heure"
+          ]
+        }
+      ]
+    }
+  ],
+  "calendars": [],
+  "upcoming_roadmap": []
+}

@@ -1,0 +1,21 @@
+[package]
+name = "french-worker"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "french_worker"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std", "wasmbind"] }
+js-sys = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+tutor_core = { package = "core", path = "../core" }
+url = "2"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Crypto", "CryptoKey", "ReadableStream", "SubtleCrypto"] }
+worker = { version = "0.9.0", features = ["d1"] }

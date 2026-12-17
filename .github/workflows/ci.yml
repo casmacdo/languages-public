@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Demo smoke test
+        run: cargo test -p core --test demo_smoke
+      - name: Check core wasm32 target
+        run: cargo check -p core --target wasm32-unknown-unknown
+      - name: Check worker wasm32 target
+        run: cargo check -p french-worker --target wasm32-unknown-unknown
+
+  demo:
+    name: Demo fixture and boundary check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Python lint
+        run: uvx ruff check ml/analyze.py ml/test_acoustic.py scripts/test_public_demo.py
+      - name: Demo fixture validation
+        run: |
+          python3 scripts/test_public_demo.py
+          python3 ml/test_acoustic.py

@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "notes": "Small original demo graph for the public repository. Replace with your own licensed content. Mastery and priority are computed in tutor_core from learner evidence.",
+  "sources": [
+    {
+      "id": "demo_content",
+      "title": "Public public demo fixture",
+      "url": "https://example.com/languages-demo",
+      "license": "MIT",
+      "attribution": "Languages contributors"
+    }
+  ],
+  "objectives": [
+    {
+      "id": "skill.demo_greetings",
+      "kind": "competency",
+      "title": "Saluer et se présenter",
+      "description_en": "Greet someone and introduce yourself in French.",
+      "cefr_band": "A2",
+      "qc_level": "qc3",
+      "modalities": ["CO", "PO", "CE", "PE"],
+      "prerequisites": [],
+      "related": [],
+      "frequency_per_million": null,
+      "tags": ["practice_skill", "demo"],
+      "skill_ids": ["demo_greetings"],
+      "content_origin": "practice_variation",
+      "provenance": {
+        "authorship": "external_human",
+        "source_ref": "Original public repository demo fixture",
+        "source_url": null,
+        "license": "MIT",
+        "attribution": "Languages contributors",
+        "checksum_sha256": null,
+        "distribution_scope": "repo_open"
+      }
+    },
+    {
+      "id": "skill.demo_polite_questions",
+      "kind": "competency",
+      "title": "Poser une question polie",
+      "description_en": "Use « Est-ce que » to turn a statement into a polite question.",
+      "cefr_band": "A2",
+      "qc_level": "qc3",
+      "modalities": ["CO", "PO", "CE", "PE"],
+      "prerequisites": ["skill.demo_greetings"],
+      "related": [],
+      "frequency_per_million": null,
+      "tags": ["practice_skill", "demo"],
+      "skill_ids": ["demo_polite_questions"],
+      "content_origin": "practice_variation",
+      "provenance": {
+        "authorship": "external_human",
+        "source_ref": "Original public repository demo fixture",
+        "source_url": null,
+        "license": "MIT",
+        "attribution": "Languages contributors",
+        "checksum_sha256": null,
+        "distribution_scope": "repo_open"
+      }
+    },
+    {
+      "id": "lexeme.bonjour.demo",
+      "kind": "lexeme",
+      "title": "bonjour",
+      "description_en": "Demo lexical building block for the public repository.",
+      "cefr_band": "A1",
+      "qc_level": "qc1",
+      "modalities": ["CO", "PO", "CE", "PE"],
+      "prerequisites": [],
+      "related": [],
+      "frequency_per_million": 120.5,
+      "tags": ["flelex", "demo"],
+      "skill_ids": ["demo_greetings"],
+      "content_origin": "practice_variation",
+      "provenance": {
+        "authorship": "external_human",
+        "source_ref": "Original public repository demo fixture",
+        "source_url": null,
+        "license": "MIT",
+        "attribution": "Languages contributors",
+        "checksum_sha256": null,
+        "distribution_scope": "repo_open"
+      }
+    }
+  ]
+}
