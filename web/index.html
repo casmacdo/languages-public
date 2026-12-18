@@ -1021,6 +1021,9 @@
             <span id="ph-target-week"></span>
             <span id="ph-target-advance"></span>
           </div>
+          <label style="display:flex;justify-content:center;gap:0.4rem;align-items:center;margin:0 0 0.8rem;font-size:0.82rem;color:var(--muted);">
+            <input type="checkbox" id="cue-study"> <span data-i18n="cue_study">Optional: sometimes ask me to retry before showing a hint</span>
+          </label>
         <nav class="home-paths" aria-label="Explore">
             <button type="button" class="path-card" data-view="view-sequence" id="home-path-sequence">
               <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 5h9a3.5 3.5 0 0 1 0 7H8a3.5 3.5 0 0 0 0 7h9"/></svg>
@@ -1726,6 +1729,20 @@
           await loadPracticeHome();
         }
         return res;
+      }
+
+      function newObservationId() {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        return [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
+      }
+
+      async function recordObservation(data) {
+        try {
+          await apiFetch("/api/practice/observe", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ revision: data.kind === "exercise" ? 2 : 1, ...data }),
+          });
+        } catch (_) {}
       }
 
       function getAudioContext() {
@@ -4033,9 +4050,9 @@
         const slot = set?.slots[set.current_idx];
         const inRunner = $("practice-runner-card").style.display !== "none";
         const word = !inRunner && !slot?.current_draft && !slot?.completed && dueSpelling();
-        if (word) return {skill, title:"One word from memory", reason:"A quick spelling check before practice.",
+        if (word) return {skill, choice:"word", title:"One word from memory", reason:"A quick spelling check before practice.",
           label:"Review word", run:() => reviewSpelling(word, continuePractice)};
-        if (set) return {skill, title, reason:uiLang === "fr"
+        if (set) return {skill, choice:"resume", title, reason:uiLang === "fr"
           ? `Reprenez à la question ${set.current_idx + 1} sur ${set.slots.length}.`
           : `Pick up at question ${set.current_idx + 1} of ${set.slots.length}.`,
           label:uiT("resume_practice", "Resume practice"), run:continuePractice};
@@ -4043,7 +4060,7 @@
         if (!afterRecall && recallDue > 0 && !warmupDone(h) && hasShortRecall(h)) {
           const first = h.learning_path?.recall_queue?.find(item => item.kind !== "chat_focus");
           const topic = first?.kind === "practice_review" && first.skill_title;
-          return {skill, title: uiT("recall_warmup_title", "3-minute recall warm-up"),
+          return {skill, choice:"warmup", title: uiT("recall_warmup_title", "3-minute recall warm-up"),
             reason: topic ? (uiLang === "fr" ? `De mémoire : ${topic}` : `From memory: ${topic}`)
               : uiLang === "fr" ? "Retrouvez jusqu’à 5 réponses de mémoire avant de consulter les indices."
               : "Try up to 5 items from memory before using a hint.",
@@ -4054,12 +4071,12 @@
         if (step?.drill && step.skill_id === skill.id && !h.all_skills_done &&
             Number(localStorage.getItem("podcast:resumeAfter")) <= Date.now()) {
           const due = step.reason === "due";
-          return {skill, podcast:true, title:due ? "Listen again from memory" : "Catch one word in conversation",
+          return {skill, choice:"listening", podcast:true, title:due ? "Listen again from memory" : "Catch one word in conversation",
             reason:due ? "A Québec clip is due for review. Try it without a hint."
               : "Word boundaries have been tricky. Listen for one missing word in a Québec podcast.",
             label:"Listen now", run:() => startPathDrill(step)};
         }
-        if (h.all_skills_done) return {skill, title:"Make an appointment", reason:"Work around a schedule conflict.",
+        if (h.all_skills_done) return {skill, choice:"practice", title:"Make an appointment", reason:"Work around a schedule conflict.",
           label:"Start practice", run:continuePractice};
         const focus = needsReps(skill);
         const recurring = focus && h.recurring?.skill_id === skill.id && h.recurring.missed_sets >= 2;
@@ -4069,7 +4086,7 @@
           : focus ? (fr ? "Reprenez les difficultés de la dernière série sans indice." : "Try the tricky parts of your last set without hints.")
           : isSofadSkill(skill) && skill.title !== title ? skill.title
           : (fr ? "Dites votre réponse à voix haute avant de l’écrire." : "Say your answer aloud before you type it.");
-        return {skill, title, reason, label:focus ? (fr ? "Pratique ciblée" : "Start focused practice")
+        return {skill, choice:"practice", title, reason, label:focus ? (fr ? "Pratique ciblée" : "Start focused practice")
           : (fr ? "Commencer" : "Start practice"), run:continuePractice};
       }
 
@@ -4077,6 +4094,13 @@
         const h = pState.home;
         if (!h) return;
         syncProfileControls(h);
+        if ($("cue-study")) {
+          $("cue-study").checked = localStorage.getItem("learning:cueStudy") === "1";
+          $("cue-study").onchange = (e) => {
+            if (e.target.checked) localStorage.setItem("learning:cueStudy", "1");
+            else localStorage.removeItem("learning:cueStudy");
+          };
+        }
         const curSk = (h.skills || []).find((s) => s.id === h.current_skill_id) || (h.skills || [])[0];
         if (!curSk) return;
         const ep = (h.episodes || []).find((e) => e.episode === curSk.episode && e.cefr_band === curSk.cefr_band);
@@ -4566,6 +4590,20 @@
         if (pState.autoPlayCorrect && ex.prompt_audio) {
           playPracticeAudio(ex.prompt_audio, $("btn-ex-listen"), { auto: true });
         }
+        const obsKey = `${set.set_id}:${set.current_idx}:${slot.attempts_on_slot || 0}`;
+        if (pState.observationKey !== obsKey && !slot.completed) {
+          pState.observationKey = obsKey;
+          pState.observationId = newObservationId();
+          pState.revisions = 0;
+          pState.cueReveal = false;
+          pState.cueArm = localStorage.getItem("learning:cueStudy") === "1"
+            ? (parseInt(pState.observationId.slice(-1), 16) % 2 ? "pause" : "standard") : null;
+        }
+        const countEdit = () => {
+          if (pState.observationId && !pState.awaitingAdvance) pState.revisions = Math.min(500, pState.revisions + 1);
+        };
+        textInp.oninput = countEdit;
+        areaInp.oninput = countEdit;
         if (!document.hidden && !slot.first_attempt_done && !slot.current_draft &&
             !slot.is_remediation && !slot.is_requeued_error && !pState.usedHint) {
           attemptClock = { start: performance.now() };
@@ -4620,14 +4658,16 @@
         const slotIdx = pState.runner.set.current_idx;
         const clock = attemptClock;
         attemptClock = null;
+        const elapsedMs = clock ? Math.min(3600000, Math.round(performance.now() - clock.start)) : undefined;
         try {
           const res = await apiFetch("/api/practice/check", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               response_text: val,
-              first_check_ms: clock ? Math.round(performance.now() - clock.start) : undefined,
+              first_check_ms: elapsedMs,
               first_hint_ms: clock?.hint,
+              observation_id: pState.observationId || undefined,
               used_hint: pState.usedHint,
               self_check_passed: selfCheckPassed,
               request_id: reqId,
@@ -4649,6 +4689,15 @@
             $("btn-runner-context").textContent = data.grade.passed ? uiT("review_btn", "Review") : uiT("hint", "Hint");
           }
           scheduleSpelling(pState.runner, data.grade, pState.repair, val);
+          if (clock && pState.observationId) {
+            await recordObservation({
+              id: pState.observationId, kind: "exercise", status: "checked",
+              skill_id: pState.runner.skill?.id, exercise_id: pState.runner.exercise?.id,
+              active_ms: elapsedMs, hint_ms: clock.hint, revisions: pState.revisions || 0,
+              replays: pState.assistance.audio_replays || 0,
+              cue_arm: localStorage.getItem("learning:cueStudy") === "1" ? pState.cueArm : undefined,
+            });
+          }
           await renderFeedback(data.grade, data.update);
         } finally {
           pState.inFlight = false;
@@ -6383,7 +6432,10 @@
 
       // Wire Practice Home & Runner buttons
       $("btn-practice-continue").addEventListener("click", () => {
-        nextPractice().run();
+        const next = nextPractice();
+        void recordObservation({ id: newObservationId(), kind: "decision", status: "selected",
+          choice: next.choice || "practice", skill_id: next.skill?.id });
+        next.run();
       });
 
       function continuePractice() {
@@ -6461,10 +6513,25 @@
         if (!hint || pState.inFlight || pState.awaitingAdvance) return;
         const box = $("ex-hint-box");
         const show = box.style.display === "none";
+        const input = activeInputEl();
+        if (show && localStorage.getItem("learning:cueStudy") === "1" &&
+            pState.cueArm === "pause" && !pState.cueReveal) {
+          box.innerHTML = `<span>${uiLang === "fr" ? "Essayez encore de mémoire." : "Try once more from memory."}</span>
+            <button type="button" id="btn-reveal-clue" class="btn link">${uiLang === "fr" ? "Afficher l’indice" : "Show clue"}</button>`;
+          box.style.display = "block";
+          $("btn-reveal-clue").onclick = () => {
+            pState.cueReveal = true;
+            box.textContent = hint;
+            persistAssist({ used_hint_or_example: true }, input.value);
+            focusPracticeInput();
+          };
+          syncHintButton();
+          input.focus();
+          return;
+        }
         box.textContent = show ? hint : "";
         box.style.display = show ? "block" : "none";
         syncHintButton();
-        const input = activeInputEl();
         if (show) persistAssist({ used_hint_or_example: true }, input.value);
         input.focus();
       });
@@ -6818,6 +6885,7 @@
           tab_gaps: "Lacunes de contenu / file",
           speak_eyebrow: "Production orale — Parler à voix haute",
           plan_details: "Carte et progrès",
+          cue_study: "Facultatif : me demander parfois de réessayer avant de montrer un indice",
           back_to_task: "Retour à ma prochaine étape",
           resume_practice: "Reprendre la série",
           path_sequence_eyebrow: "Parcours d'apprentissage",

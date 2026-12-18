@@ -2674,6 +2674,72 @@ pub async fn clear_practice_active_set(db: &D1Database) -> Result<()> {
     Ok(())
 }
 
+pub fn prepare_learning_observation(
+    db: &D1Database,
+    clean: &serde_json::Value,
+    now: &str,
+) -> Result<D1PreparedStatement> {
+    let text = |key: &str| clean.get(key).and_then(serde_json::Value::as_str);
+    let number = |key: &str| clean.get(key).and_then(serde_json::Value::as_i64);
+    db.prepare(
+        "INSERT INTO learning_observations \
+         (id,created_at,revision,kind,skill_id,exercise_id,active_ms,hint_ms,feedback_ms,revisions,replays,choice,detail) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
+         ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, kind=excluded.kind, \
+         skill_id=excluded.skill_id, exercise_id=excluded.exercise_id, active_ms=excluded.active_ms, \
+         hint_ms=excluded.hint_ms, feedback_ms=excluded.feedback_ms, revisions=excluded.revisions, \
+         replays=excluded.replays, choice=excluded.choice, detail=excluded.detail \
+         WHERE excluded.revision > learning_observations.revision",
+    )
+    .bind(&[
+        js_str(text("id").unwrap_or("")),
+        js_str(now),
+        js_i64(number("revision").unwrap_or(0)),
+        js_str(text("kind").unwrap_or("")),
+        js_opt_str(text("skill_id")),
+        js_opt_str(text("exercise_id")),
+        js_i64(number("active_ms").unwrap_or(0)),
+        js_i64(number("hint_ms").unwrap_or(0)),
+        js_i64(number("feedback_ms").unwrap_or(0)),
+        js_i64(number("revisions").unwrap_or(0)),
+        js_i64(number("replays").unwrap_or(0)),
+        js_opt_str(text("choice")),
+        js_str(&clean.to_string()),
+    ])
+}
+
+pub async fn list_recall_evidence(
+    db: &D1Database,
+) -> Result<std::collections::HashMap<String, i64>> {
+    #[derive(Deserialize)]
+    struct Row {
+        exercise_id: String,
+        samples: i64,
+        recalled: i64,
+    }
+    let rows: Vec<Row> = db
+        .prepare(
+            "SELECT exercise_id, count(*) AS samples, coalesce(sum(is_correct),0) AS recalled \
+             FROM practice_attempts WHERE is_first_attempt=1 AND assisted=0 \
+             AND is_delayed_first=1 \
+             AND verdict NOT IN ('uncertain_wording','needs_self_check','empty','revealed_skip') \
+             GROUP BY exercise_id HAVING count(*) >= 5",
+        )
+        .all()
+        .await?
+        .results()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let boost = tutor_core::practice::path::evidence_boost(
+                r.samples.max(0) as u32,
+                r.recalled.max(0) as u32,
+            );
+            (boost > 0).then_some((r.exercise_id, boost))
+        })
+        .collect())
+}
+
 pub async fn list_practice_memory(
     db: &D1Database,
 ) -> Result<Vec<tutor_core::practice::engine::PracticeMemoryRecord>> {
@@ -2751,13 +2817,14 @@ pub fn prepare_practice_attempt(
     initial_draft: Option<&str>,
     feature_tag: Option<&str>,
     expected_bucket: Option<&str>,
+    predicted_retention: Option<f64>,
     now: DateTime<Utc>,
 ) -> Result<D1PreparedStatement> {
     db.prepare(
         "INSERT INTO practice_attempts \
-         (id, set_id, exercise_id, skill_id, response_text, is_first_attempt, used_hint, is_correct, is_fresh_production, is_review, error_category, computed_grade, created_at, request_id, task_type, assisted, assistance_detail_json, verdict, is_delayed_first, initial_draft, feature_tag, expected_bucket) \
-         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22 \
-         FROM practice_active_set WHERE id=1 AND state_json=?23",
+         (id, set_id, exercise_id, skill_id, response_text, is_first_attempt, used_hint, is_correct, is_fresh_production, is_review, error_category, computed_grade, created_at, request_id, task_type, assisted, assistance_detail_json, verdict, is_delayed_first, initial_draft, feature_tag, expected_bucket, predicted_retention) \
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23 \
+         FROM practice_active_set WHERE id=1 AND state_json=?24",
     )
     .bind(&[
         js_str(id),
@@ -2782,6 +2849,7 @@ pub fn prepare_practice_attempt(
         js_opt_str(initial_draft),
         js_opt_str(feature_tag),
         js_opt_str(expected_bucket),
+        predicted_retention.map_or(JsValue::NULL, js_f64),
         js_str(snapshot),
     ])
 }

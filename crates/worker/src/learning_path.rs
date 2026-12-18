@@ -1404,11 +1404,13 @@ pub async fn build_learning_path(db: &D1Database, input: PathHomeInput<'_>) -> R
         }
     }
 
+    let recall_evidence = db::list_recall_evidence(db).await.unwrap_or_default();
     let ordered_recall = order_recall_queue(
         recall_items_for_order,
         input.memory,
         now,
         input.current_skill_id,
+        &recall_evidence,
     );
     let mut recall_queue: Vec<Value> = Vec::new();
     let mut emitted_practice_skills: HashSet<String> = HashSet::new();

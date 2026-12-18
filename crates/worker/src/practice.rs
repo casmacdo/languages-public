@@ -13,9 +13,9 @@ use tutor_core::practice::curriculum::{
     find_calendar, find_exercise, find_skill, load_practice_curriculum,
 };
 use tutor_core::practice::engine::{
-    advance_set_cursor, build_practice_set_with_history, evaluate_set_completion,
-    record_slot_submission_with_context, ActivePracticeSet, AssistanceFlags, PracticeMode,
-    SkillStatus, ADVANCEMENT_MIN_FRESH_PRODUCTION, ADVANCEMENT_MIN_INDEPENDENT_RATIO,
+    advance_set_cursor, evaluate_set_completion, record_slot_submission_with_context,
+    ActivePracticeSet, AssistanceFlags, PracticeMode, SkillStatus,
+    ADVANCEMENT_MIN_FRESH_PRODUCTION, ADVANCEMENT_MIN_INDEPENDENT_RATIO,
 };
 use tutor_core::practice::focus;
 use tutor_core::practice::grader::{grade_answer, normalize_for_match, GradeResult, GradeVerdict};
@@ -92,6 +92,24 @@ pub(crate) async fn load_effective_practice_curriculum(
     let mut cur = merge_private_packs(cur, decoded);
     cur.review_only = db::saved_sofad_exercises(db).await?;
     Ok(cur)
+}
+
+fn retention_prediction(
+    memory: Option<&tutor_core::practice::engine::PracticeMemoryRecord>,
+    profile: Option<&tutor_core::models::LearnerProfile>,
+    now: chrono::DateTime<Utc>,
+) -> Option<f64> {
+    let memory = memory?;
+    let last = memory.last_review_at?;
+    let weights = tutor_core::fsrs::FsrsWeights::from_json_opt(
+        profile.and_then(|p| p.fsrs_weights_json.as_deref()),
+    );
+    let elapsed = (now - last).num_seconds().max(0) as f64 / 86_400.0;
+    Some(tutor_core::fsrs::retrievability(
+        elapsed,
+        memory.stability,
+        &weights,
+    ))
 }
 
 fn unauthorized() -> Result<Response> {
@@ -588,6 +606,7 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
         .unwrap_or(QcLevel::Qc3);
 
     let memory = db::list_practice_memory(&db).await?;
+    let recall_evidence = db::list_recall_evidence(&db).await?;
     let mode = payload.mode.unwrap_or(PracticeMode::Standard);
 
     let target_skill_id = payload.skill_id.unwrap_or_else(|| {
@@ -602,7 +621,7 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
                         && find_exercise(&cur, &m.exercise_id).is_some()
                 })
                 .collect();
-            tutor_core::practice::path::rank_due_cards(&mut due, now, &current);
+            tutor_core::practice::path::rank_due_cards(&mut due, now, &current, &recall_evidence);
             if let Some(card) = due.first() {
                 return card.skill_id.clone();
             }
@@ -616,7 +635,7 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
     let prior_ids = db::list_prior_attempted_exercise_ids(&db, &target_skill_id).await?;
     let set_id = format!("pset_{}", oauth::random_base64url(10)?);
 
-    let Some(mut set) = build_practice_set_with_history(
+    let Some(mut set) = tutor_core::practice::engine::build_practice_set_ranked(
         &cur,
         &target_skill_id,
         mode,
@@ -626,6 +645,7 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
         payload.familiar,
         sets_completed,
         set_id,
+        &recall_evidence,
         now,
     ) else {
         return Response::error("Unknown skill_id", 404);
@@ -700,6 +720,28 @@ struct CheckPracticeBody {
     assistance: Option<AssistanceFlags>,
     first_hint_ms: Option<u32>,
     first_check_ms: Option<u32>,
+    observation_id: Option<String>,
+}
+
+pub async fn handle_practice_observe(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
+    if oauth::authenticate_player(&req, &ctx.env).await?.is_none() {
+        return unauthorized();
+    }
+    let body = req.text().await?;
+    let Some(clean) = tutor_core::practice::intelligence::parse_observation(&body) else {
+        return Response::error("Invalid observation", 400);
+    };
+    let db = ctx.env.d1("DB")?;
+    let now = Utc::now().to_rfc3339();
+    db::prepare_learning_observation(&db, &clean, &now)?
+        .run()
+        .await?;
+    // Bounded retention: observations support short iteration, not permanent surveillance.
+    let _ = db
+        .prepare("DELETE FROM learning_observations WHERE created_at < strftime('%Y-%m-%dT%H:%M:%S','now','-90 days')")
+        .run()
+        .await;
+    Response::from_json(&json!({ "ok": true }))
 }
 
 #[derive(Deserialize, Default)]
@@ -786,6 +828,8 @@ pub async fn handle_practice_check(mut req: Request, ctx: RouteContext<()>) -> R
     }
 
     let existing_mem = db::get_practice_memory(&db, &ex.id).await?;
+    let profile = db::get_profile(&db).await?;
+    let predicted = retention_prediction(existing_mem.as_ref(), profile.as_ref(), now);
     let update = record_slot_submission_with_context(
         &mut set,
         ex,
@@ -839,6 +883,15 @@ pub async fn handle_practice_check(mut req: Request, ctx: RouteContext<()>) -> R
                     detail["first_hint_ms"] = json!(hint);
                 }
             }
+            if upd.is_first_attempt {
+                if let Some(id) = payload
+                    .observation_id
+                    .as_deref()
+                    .filter(|id| tutor_core::practice::intelligence::valid_observation_id(id))
+                {
+                    detail["observation_id"] = json!(id);
+                }
+            }
             let assist_json = serde_json::to_string(&detail).ok();
             let tt_str = ex.effective_task_type().as_str();
             writes.push(db::prepare_practice_attempt(
@@ -865,6 +918,7 @@ pub async fn handle_practice_check(mut req: Request, ctx: RouteContext<()>) -> R
                 updated_slot.initial_draft.as_deref(),
                 Some(ex.effective_feature_tag()),
                 ex.expected_token_bucket(),
+                predicted,
                 now,
             )?);
 
@@ -1004,6 +1058,9 @@ pub async fn handle_practice_advance(mut req: Request, ctx: RouteContext<()>) ->
                     };
                     let reveal_req_id = format!("reveal_{}_{}", set.set_id, slot_snapshot.slot_id);
                     let existing_mem = db::get_practice_memory(&db, &ex.id).await?;
+                    let profile = db::get_profile(&db).await?;
+                    let predicted =
+                        retention_prediction(existing_mem.as_ref(), profile.as_ref(), now);
                     if let Some(upd) = record_slot_submission_with_context(
                         &mut set,
                         ex,
@@ -1048,6 +1105,7 @@ pub async fn handle_practice_advance(mut req: Request, ctx: RouteContext<()>) ->
                                 slot_snapshot.initial_draft.as_deref(),
                                 Some(ex.effective_feature_tag()),
                                 ex.expected_token_bucket(),
+                                predicted,
                                 now,
                             )?);
 

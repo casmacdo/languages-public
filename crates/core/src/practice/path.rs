@@ -624,6 +624,20 @@ pub struct RecallQueueItem {
     pub source_id: Option<String>,
 }
 
+/// Only adapt to delayed evidence after five unaided observations. Sparse or
+/// mixed evidence changes nothing; poor evidence earns at most six hours.
+pub fn evidence_boost(samples: u32, recalled: u32) -> i64 {
+    if samples < 5 {
+        return 0;
+    }
+    let rate = f64::from(recalled.min(samples)) / f64::from(samples);
+    if rate >= 0.5 {
+        0
+    } else {
+        ((0.5 - rate) * 43_200.0).round() as i64
+    }
+}
+
 /// Rank only already-due work. Bonuses are hours of head start, never changes
 /// to the schedule. Even a repeatedly missed card cannot jump a day of backlog.
 fn review_key(
@@ -631,8 +645,9 @@ fn review_key(
     due: DateTime<Utc>,
     current: bool,
     memory: Option<&PracticeMemoryRecord>,
+    evidence_bonus: i64,
 ) -> i64 {
-    let mut bonus = if current { 4 * 3600 } else { 0 };
+    let mut bonus = evidence_bonus + if current { 4 * 3600 } else { 0 };
     if let Some(m) = memory {
         bonus += i64::from(m.lapses.min(3)) * 3 * 3600;
         if m.stability.is_finite() && m.stability > 0.0 {
@@ -643,7 +658,12 @@ fn review_key(
     due.timestamp() - bonus
 }
 
-pub fn rank_due_cards(cards: &mut [&PracticeMemoryRecord], now: DateTime<Utc>, skill: &str) {
+pub fn rank_due_cards(
+    cards: &mut [&PracticeMemoryRecord],
+    now: DateTime<Utc>,
+    skill: &str,
+    evidence: &HashMap<String, i64>,
+) {
     cards.sort_by_key(|m| {
         (
             review_key(
@@ -651,6 +671,7 @@ pub fn rank_due_cards(cards: &mut [&PracticeMemoryRecord], now: DateTime<Utc>, s
                 m.next_review_at.unwrap_or(now),
                 m.skill_id == skill,
                 Some(m),
+                evidence.get(&m.exercise_id).copied().unwrap_or(0),
             ),
             m.next_review_at,
             m.exercise_id.as_str(),
@@ -663,6 +684,7 @@ pub fn order_recall_queue(
     memory: &[PracticeMemoryRecord],
     now: DateTime<Utc>,
     current: &str,
+    evidence: &HashMap<String, i64>,
 ) -> Vec<RecallQueueItem> {
     let by_exercise: HashMap<_, _> = memory.iter().map(|m| (m.exercise_id.as_str(), m)).collect();
     let mut seen: HashSet<String> = HashSet::new();
@@ -677,8 +699,24 @@ pub fn order_recall_queue(
                 .split_once(':')
                 .and_then(|(_, id)| by_exercise.get(id).copied()),
         };
+        let boost = if item.kind == RecallKind::PracticeReview {
+            item.source_id
+                .as_deref()
+                .or_else(|| item.id.split_once(':').map(|(_, id)| id))
+                .and_then(|id| evidence.get(id))
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         (
-            review_key(now, due, item.skill_id.as_deref() == Some(current), card),
+            review_key(
+                now,
+                due,
+                item.skill_id.as_deref() == Some(current),
+                card,
+                boost,
+            ),
             due,
             item.kind.priority(),
             item.id.clone(),

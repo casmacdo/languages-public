@@ -4,6 +4,7 @@ pub mod curriculum;
 pub mod engine;
 pub mod focus;
 pub mod grader;
+pub mod intelligence;
 pub mod path;
 pub mod podcast_drill;
 

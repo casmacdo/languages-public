@@ -158,6 +158,7 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .post_async("/api/practice/assist", practice::handle_practice_assist)
         .post_async("/api/practice/check", practice::handle_practice_check)
         .post_async("/api/practice/advance", practice::handle_practice_advance)
+        .post_async("/api/practice/observe", practice::handle_practice_observe)
         .post_async("/api/practice/chat", practice::handle_practice_chat)
         .post_async(
             "/api/practice/own-sentence",

@@ -8,7 +8,7 @@ use crate::practice::{ExerciseStage, PracticeCurriculum, PracticeExercise, TaskT
 use crate::taxonomy::{ErrorCategory, SkillModality};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_SET_SIZE: usize = 10;
 pub const TEST_OUT_SET_SIZE: usize = 3;
@@ -416,6 +416,35 @@ pub fn build_practice_set_with_history(
     set_id: impl Into<String>,
     now: DateTime<Utc>,
 ) -> Option<ActivePracticeSet> {
+    build_practice_set_ranked(
+        curriculum,
+        skill_id,
+        mode,
+        due_memory_cards,
+        recent_error_categories,
+        prior_attempted_ids,
+        familiar_entry,
+        sets_completed,
+        set_id,
+        &HashMap::new(),
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_practice_set_ranked(
+    curriculum: &PracticeCurriculum,
+    skill_id: &str,
+    mode: PracticeMode,
+    due_memory_cards: &[PracticeMemoryRecord],
+    recent_error_categories: &[ErrorCategory],
+    prior_attempted_ids: &[String],
+    familiar_entry: bool,
+    sets_completed: u32,
+    set_id: impl Into<String>,
+    recall_evidence: &HashMap<String, i64>,
+    now: DateTime<Utc>,
+) -> Option<ActivePracticeSet> {
     let skill = curriculum.skills.iter().find(|s| s.id == skill_id)?;
     let set_id = set_id.into();
     let calendar_variant_idx = (sets_completed as usize) % curriculum.calendars.len().max(1);
@@ -547,7 +576,7 @@ pub fn build_practice_set_with_history(
                         && skill.exercises.iter().any(|ex| ex.id == m.exercise_id)
                 })
                 .collect();
-            super::path::rank_due_cards(&mut due, now, skill_id);
+            super::path::rank_due_cards(&mut due, now, skill_id, recall_evidence);
             for mem in due {
                 if chosen.len() >= DELAYED_REVIEW_SET_SIZE {
                     break;
@@ -683,7 +712,7 @@ pub fn build_practice_set_with_history(
                         .is_some_and(|lr| (now - lr).num_hours() >= 12)
             })
             .collect();
-        super::path::rank_due_cards(&mut due_candidates, now, skill_id);
+        super::path::rank_due_cards(&mut due_candidates, now, skill_id, recall_evidence);
         due_candidates
             .retain(|m| super::curriculum::find_exercise(curriculum, &m.exercise_id).is_some());
         due_candidates.truncate(MAX_DUE_REVIEWS_PER_SET);
