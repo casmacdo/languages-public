@@ -64,17 +64,15 @@
     .brand-home:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
     .back-home { margin: 0 0 0.4rem; padding: 0.15rem 0; color: var(--muted); font-size: 0.84rem; }
     .view-heading { font-size: 1.45rem; margin: 0.2rem 0 0.85rem; letter-spacing: -0.03em; }
-    .home-paths { margin: 1rem 0 1.2rem; }
-    .home-paths-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0.4rem; margin-bottom: 0.45rem; }
-    .home-paths-head h2 { font-size: 1.05rem; margin: 0; }
-    .home-path-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(12.5rem, 1fr)); gap: 0.55rem; }
-    .path-card { position: relative; display: flex; flex-direction: column; gap: 0.22rem; text-align: left; background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 0.75rem 0.9rem; color: var(--text); cursor: pointer; box-shadow: 0 1px 3px rgba(38, 51, 43, 0.06); font: inherit; }
-    .path-card:hover { border-color: var(--accent); }
+    .home-paths { display:flex; justify-content:center; gap:clamp(1rem,4vw,3rem); }
+    .path-card { display:flex; align-items:center; gap:0.55rem; min-height:44px; background:none; border:0; padding:0.3rem; color:var(--muted); cursor:pointer; font-size:0.9rem; font-weight:600; line-height:1.3; }
+    .path-card svg { width:1.2rem; height:1.2rem; flex:none; stroke:currentColor; fill:none; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+    .path-card:hover { color:var(--accent); text-decoration:underline; text-underline-offset:0.25rem; }
     .path-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .path-card-eyebrow { font-size: 0.7rem; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--accent); }
-    .path-card strong { font-size: 1rem; line-height: 1.25; }
-    .path-card-note { font-size: 0.8rem; color: var(--muted); line-height: 1.4; padding-right: 1.2rem; }
-    .path-card-arrow { position: absolute; right: 0.9rem; bottom: 0.8rem; color: var(--accent); font-size: 1rem; }
+    @media (max-width:640px) {
+      .home-paths {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0.25rem}
+      .path-card {flex-direction:column; gap:0.35rem; font-size:0.8125rem; overflow-wrap:anywhere; text-wrap:balance}
+    }
     .more-section { padding: 0.85rem 1rem; }
     .more-section > summary { cursor: pointer; font-weight: 700; font-size: 1rem; color: var(--text); list-style: none; display: flex; align-items: center; justify-content: space-between; }
     .more-section > summary::-webkit-details-marker { display: none; }
@@ -721,13 +719,23 @@
     #view-practice {max-width:68rem; margin:0 auto}
     #view-practice > .card {background:none; border:none; box-shadow:none; padding:0}
     #practice-home-card, #practice-summary-card, #practice-runner-card {max-width:46rem; margin-left:auto; margin-right:auto;}
-    #practice-home-card {margin-top:0.75rem; margin-bottom:1.25rem; text-align:center}
+    #view-practice > #practice-home-card {margin:0 auto; text-align:center; padding:clamp(1rem,3.5vh,2.4rem) 0; max-width:48rem}
+    #practice-home-card .hero-title {overflow-wrap:anywhere}
+    #view-practice #btn-practice-continue {min-height:54px; min-width:min(15rem,100%); font-size:1.125rem; font-weight:650; box-shadow:0 4px 12px #24533d20}
+    #btn-practice-continue:focus-visible, #map-return:focus-visible {outline:3px solid var(--accent); outline-offset:4px}
+    #ph-plan {margin:0.65rem auto 0; color:var(--muted); font-size:0.875rem}
+    #ph-plan summary {width:fit-content; margin:auto; padding:0.5rem; cursor:pointer}
+    #ph-plan summary:hover {color:var(--accent)}
+    #ph-plan[open] {background:var(--panel); border-radius:1rem; padding-bottom:1rem}
     #practice-summary-card {margin-top:clamp(2.5rem,10vh,6rem); text-align:center}
     #view-practice .hero-title {font-size:clamp(1.75rem,3.4vw,2.4rem); letter-spacing:-0.045em; line-height:1.12; text-wrap:balance; margin:0 auto 0.55rem}
     #view-practice .hero-sub {margin:0 auto 1rem; font-size:1rem; text-wrap:balance; max-width:46ch}
-    .book-symbol {display:block; width:46px; height:39px; margin:0 auto 0.65rem; color:var(--accent)}
+    .book-symbol {display:block; width:44px; height:37px; margin:0 auto 1rem; color:var(--accent)}
     #home-dashboard {display:flex; flex-direction:column; gap:0.9rem; width:100%;}
-    #home-dashboard .home-paths {margin:0; width:100%;}
+    #home-dashboard .home-paths {margin:0 auto 1rem; width:100%; border-top:1px solid var(--border); padding-top:0.75rem}
+    #map-return {color:var(--accent); margin-left:auto}
+    #knowledge-map-detail [data-knowledge-practice] {background:var(--panel); color:var(--accent); min-height:44px; font-size:0.875rem}
+    #knowledge-map-detail [data-knowledge-practice]:hover {border-color:var(--accent)}
     #home-dashboard .knowledge-map-card {padding:1rem 1.15rem; width:100%;}
     .knowledge-map-grid {display:grid; grid-template-columns:minmax(0, 1.12fr) minmax(0, 0.88fr); gap:1.25rem; align-items:start;}
     .knowledge-map-svg {max-width:33rem;}
@@ -753,8 +761,8 @@
     .path-meta {margin-bottom:0.65rem}
     #path-band-bar {margin-top:0.85rem; align-items:flex-start}
     #path-band-bar .progress-track {width:110px}
-    .hero-meta {display:flex; flex-wrap:wrap; gap:0.35rem; align-items:center; justify-content:center; margin:-0.1rem 0 0.85rem}
-    .practice-targets {display:flex; flex-wrap:wrap; justify-content:center; gap:0.3rem 0.85rem; max-width:44rem; margin:0.85rem auto 0; font-size:0.78rem; line-height:1.45; color:var(--muted)}
+    .hero-meta {display:flex; flex-wrap:wrap; gap:0.35rem; align-items:center; justify-content:center}
+    .practice-targets {display:grid; gap:0.35rem; margin:0.75rem auto 0; padding:0 0.75rem; line-height:1.45; color:var(--muted)}
     .practice-targets > span {display:inline-flex; flex-wrap:wrap; justify-content:center; gap:0.28rem; align-items:baseline}
     .practice-targets strong {color:var(--text); font-weight:700}
     .practice-targets .target-done, .practice-targets .target-done strong {color:#2f6b4f}
@@ -970,26 +978,28 @@
     </header>
 
     <section id="view-practice" class="view-section active">
-      <div id="practice-home-card" class="card hero-practice">
-        <div class="hero-eyebrow" id="ph-learn-now-label" data-i18n="learn_now">Learn now</div>
+      <div id="practice-home-card" class="card hero-practice" role="region" aria-labelledby="ph-learn-now-label">
+        <span hidden id="ph-learn-now-label" data-i18n="learn_now">Learn now</span>
         <svg class="book-symbol" width="64" height="54" viewBox="0 0 64 54" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round" aria-hidden="true">
           <path d="M32 14Q21 6 5 10V44Q20 40 32 48Q44 40 59 44V10Q43 6 32 14V48" fill="#eaf1e4"/>
           <path d="M32 14Q41 6 51 4V37Q41 39 32 48Z" fill="white"/>
         </svg>
         <h2 class="hero-title" id="ph-title">Loading</h2>
         <p class="hero-sub" id="ph-sub"></p>
-        <div class="hero-meta" aria-label="Active plan">
-          <span id="ph-meta-band" class="badge">A2 / QC 3</span>
-          <span id="ph-meta-plan" class="badge"></span>
-          <span id="ph-meta-streak" class="badge" style="display:none;"></span>
-          <span id="ph-meta-recall" class="badge" style="display:none;"></span>
-        </div>
-        <button id="btn-practice-continue" class="btn primary" disabled>Continue</button>
-        <div id="ph-targets" class="practice-targets" aria-label="Practice targets">
-          <span id="ph-target-today"></span>
-          <span id="ph-target-week"></span>
-          <span id="ph-target-advance"></span>
-        </div>
+        <button id="btn-practice-continue" class="btn primary" aria-describedby="ph-title ph-sub" disabled>Continue</button>
+        <details id="ph-plan">
+          <summary><span id="ph-meta-band">A2 / QC 3</span> · <span data-i18n="plan_details">Plan &amp; progress</span></summary>
+          <div class="hero-meta" aria-label="Active plan">
+            <span id="ph-meta-plan" class="badge"></span>
+            <span id="ph-meta-streak" class="badge" style="display:none;"></span>
+            <span id="ph-meta-recall" class="badge" style="display:none;"></span>
+          </div>
+          <div id="ph-targets" class="practice-targets" aria-label="Practice targets">
+            <span id="ph-target-today"></span>
+            <span id="ph-target-week"></span>
+            <span id="ph-target-advance"></span>
+          </div>
+        </details>
       </div>
       <div id="home-companion-strip" class="home-companion-grid" style="display:none;">
         <div class="companion-card" id="home-podcast-card">
@@ -1012,32 +1022,20 @@
         </div>
       </div>
       <div id="home-dashboard">
-        <section class="home-paths" aria-label="Choose a path">
-          <div class="home-paths-head">
-            <h2 data-i18n="paths">Paths</h2>
-            <span class="lesson-note" data-i18n="paths_note">Only the next useful move is shown; everything else waits until you need it.</span>
-          </div>
-          <div class="home-path-grid">
+        <nav class="home-paths" aria-label="Explore">
             <button type="button" class="path-card" data-view="view-sequence" id="home-path-sequence">
-              <span class="path-card-eyebrow" data-i18n="path_sequence_eyebrow">Learning path</span>
-              <strong data-i18n="path_sequence_title">Continue your sequence</strong>
-              <span class="path-card-note" id="home-path-sequence-note" data-i18n="path_sequence_note">Course track, practice objectives and recall.</span>
-              <span class="path-card-arrow" aria-hidden="true">→</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 5h9a3.5 3.5 0 0 1 0 7H8a3.5 3.5 0 0 0 0 7h9"/></svg>
+              <span data-i18n="path_sequence_eyebrow">Learning path</span>
             </button>
             <button type="button" class="path-card" data-view="view-listen" id="home-path-listen">
-              <span class="path-card-eyebrow" data-i18n="path_listen_eyebrow">Listen &amp; Read</span>
-              <strong data-i18n="path_listen_title">Audio, reading and speaking</strong>
-              <span class="path-card-note" id="home-path-listen-note" data-i18n="path_listen_note">Podcasts, readings, speaking and saved phrases.</span>
-              <span class="path-card-arrow" aria-hidden="true">→</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 16v-4a9 9 0 0 1 18 0v4M3 13h4v7H5a2 2 0 0 1-2-2zM21 13h-4v7h2a2 2 0 0 0 2-2z"/></svg>
+              <span data-i18n="path_listen_eyebrow">Listen &amp; Read</span>
             </button>
             <button type="button" class="path-card" data-view="view-tools" id="home-path-tools">
-              <span class="path-card-eyebrow" data-i18n="path_tools_eyebrow">Progress &amp; tools</span>
-              <strong data-i18n="path_tools_title">Progress, maps and notes</strong>
-              <span class="path-card-note" id="home-path-tools-note" data-i18n="path_tools_note">Speaking notes, curriculum map, objectives and content gaps.</span>
-              <span class="path-card-arrow" aria-hidden="true">→</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4v16h18M8 15v-3m5 3V8m5 7V4"/></svg>
+              <span data-i18n="path_tools_eyebrow">Progress &amp; tools</span>
             </button>
-          </div>
-        </section>
+        </nav>
         <div id="knowledge-map-card" class="card knowledge-map-card" hidden></div>
       </div>
       <div id="practice-runner-card" class="card" style="display:none;">
@@ -1197,11 +1195,11 @@
         <h2 class="hero-title" id="sum-title">Summary</h2>
         <p class="hero-sub" id="sum-message"></p>
         <p id="sum-recap" class="lesson-note" style="max-width:46ch;margin:0 auto 1.1rem;"></p>
-        <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:0.5rem;margin-bottom:0.9rem;" id="sum-badges"></div>
         <div class="lesson-nav" style="justify-content:center;flex-wrap:wrap">
           <button id="btn-sum-next" class="btn primary">Next step</button>
           <button id="btn-sum-continue" class="btn">Finish session (Enter)</button>
         </div>
+        <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:0.5rem;margin:0.9rem 0;" id="sum-badges"></div>
         <details id="sum-options">
           <summary>Other options</summary>
           <div style="display:flex;flex-wrap:wrap;gap:0.6rem;margin-top:0.8rem">
@@ -1610,6 +1608,7 @@
     </section>
 
     <section id="view-tools" class="view-section">
+      <button type="button" class="btn link back-home" data-home-link>‹ Home</button>
       <div class="view-heading-row">
         <h2 class="view-heading">Progress &amp; tools</h2>
       </div>
@@ -2962,7 +2961,6 @@
         const currentId = pState.home?.current_skill_id || pState.home?.learning_path?.current_skill_id || "";
         const weak = recurringWeakBySkill().get(sk.id);
         const mastery = Math.round(Number(obj?.mastery_probability ?? (status === "mastered" ? 0.95 : status === "advanced" ? 0.72 : 0)) * 100);
-        const priority = obj?.priority_score != null ? ` · ${uiT("priority", "priority")} ${Number(obj.priority_score).toFixed(2)}` : "";
         const objectiveLine = obj?.title && obj.title !== sk.title ? `${uiT("objective", "Objective")}: ${escapeHtml(obj.title)} · ` : "";
         const nextBadge = sk.id === recommendedId
           ? `<span class="badge" style="border-color:var(--accent-2);color:#8a4b20;">${escapeHtml(uiT("next_up", "Next up"))}</span>` : "";
@@ -2974,7 +2972,8 @@
           ? `<div class="lesson-note" style="margin-top:0.2rem;color:#7c2c26;">${escapeHtml(uiT("weak_point", "Weak point"))}: ${escapeHtml(weak.categories.map(knowledgeWeakLabel).slice(0, 2).join(" · ") || uiT("needs_review", "Needs review"))} · ${weak.missedSets} ${escapeHtml(uiT("sets_short", "sets"))}</div>` : "";
         const advanceLine = `<div class="lesson-note" style="margin-top:0.2rem;">${escapeHtml(knowledgeAdvanceLine(sk))}</div>`;
         const focusMode = Boolean(weak) || needsReps(sk);
-        const actionLabel = focusMode
+        const resume = ownerId(pState.home?.active_runner) === sk.id;
+        const actionLabel = resume ? uiT("resume_practice", "Resume practice") : focusMode
           ? uiT("practice_weak_spots", "Practice weak spots")
           : uiT("practice_this_skill", "Practice this skill");
         return `<div class="meta-row" style="flex-wrap:wrap;gap:0.35rem;align-items:center;">
@@ -2983,11 +2982,11 @@
             <span class="badge">${escapeHtml(knowledgeStatusLabel(status))}</span>
             ${nextBadge}${currentBadge}${weakBadge}
           </div>
-          <div class="lesson-note" style="margin-top:0.25rem;">${objectiveLine}${mastery}% ${uiT("mastery", "mastery")}${priority}${sk.exercise_count ? ` · ${sk.exercise_count} ${uiT("exercises", "exercises")}` : ""}</div>
+          <div class="lesson-note" style="margin-top:0.25rem;">${objectiveLine}${mastery}% ${uiT("mastery", "mastery")}${sk.exercise_count ? ` · ${sk.exercise_count} ${uiT("exercises", "exercises")}` : ""}</div>
           ${weakLine}
           ${advanceLine}
           <div class="lesson-nav" style="justify-content:flex-start;margin-top:0.45rem;">
-            <button type="button" class="btn primary" data-knowledge-practice="${escapeHtml(sk.id)}" data-knowledge-mode="${focusMode ? "targeted" : "standard"}" style="padding:0.42rem 0.85rem;font-size:0.82rem;">${escapeHtml(actionLabel)}</button>
+            <button type="button" class="btn" data-knowledge-practice="${escapeHtml(sk.id)}" data-knowledge-mode="${resume ? "resume" : focusMode ? "targeted" : "standard"}">${escapeHtml(actionLabel)}</button>
           </div>`;
       }
 
@@ -3229,14 +3228,12 @@
         }).join("");
         const selectedId = knowledgeSelectedSkillId || recommendedId || currentId || skills[0]?.id;
         const nextButton = recommendedId && skills.some((sk) => sk.id === recommendedId)
-          ? `<button type="button" class="btn link knowledge-map-next" data-map-next="${escapeHtml(recommendedId)}">${escapeHtml(uiT("select_next_up", "Next up"))}</button>` : "";
+          ? `<button type="button" class="btn link knowledge-map-next" data-map-next="${escapeHtml(recommendedId)}">${escapeHtml(uiT("select_next_up", "Find suggested skill"))}</button>` : "";
         card.innerHTML = `<div class="meta-row" style="margin-bottom:0.25rem;gap:0.4rem;">
             <strong>${escapeHtml(uiT("knowledge_map_title", "Your knowledge map"))}</strong>
-            <span class="badge">${escapeHtml(activeLabel)} ${escapeHtml(uiT("active", "active"))}</span>
-            <span class="badge">${skills.length} ${escapeHtml(uiT("skills", "skills"))}</span>
-            ${nextButton}
+            <button class="btn link" id="map-return" type="button">↑ ${escapeHtml(uiT("back_to_task", "Back to my next step"))}</button>
           </div>
-          <div class="lesson-note">${escapeHtml(uiT("knowledge_map_hint", "Inner orbits are lower levels; node size marks the current or next skill. Select a node to see mastery and objective detail."))}</div>
+          <div class="lesson-note">${escapeHtml(uiT("knowledge_map_hint", "Select a skill to see your progress. Inner rings are earlier levels."))}</div>
           <div class="knowledge-map-grid">
             <div class="knowledge-map-visual">
               <svg class="knowledge-map-svg" viewBox="0 0 380 336" role="img" aria-label="${escapeHtml(uiT("knowledge_map_aria", "Knowledge map of practice skills by level and status"))}">
@@ -3259,10 +3256,12 @@
             </div>
             <div class="knowledge-map-info">
               <div id="knowledge-map-detail" class="knowledge-detail">${knowledgeDetailHtml(selectedId)}</div>
+              ${nextButton}
               <div class="knowledge-bands">${bandSummaries}</div>
             </div>
           </div>`;
         const detail = card.querySelector("#knowledge-map-detail");
+        $("map-return").onclick = focusHomeAction;
         const selectSkill = (id) => {
           knowledgeSelectedSkillId = id;
           card.querySelectorAll(".knowledge-node").forEach((n) =>
@@ -3275,6 +3274,7 @@
             if (!btn) return;
             const skill = skills.find((s) => s.id === btn.dataset.knowledgePractice);
             if (!skill) return;
+            if (ownerId(pState.home?.active_runner) === skill.id) return continuePractice();
             startPractice(skill.id, btn.dataset.knowledgeMode || (needsReps(skill) ? "targeted" : "standard"), false);
           };
         }
@@ -3719,6 +3719,12 @@
       document.querySelectorAll("[data-view]").forEach((btn) => {
         btn.addEventListener("click", () => switchView(btn.dataset.view));
       });
+      function focusHomeAction() {
+        $("ph-plan").open = false;
+        $("btn-practice-continue").focus({preventScroll:true});
+        window.scrollTo({top:0, behavior:"instant"});
+      }
+
       async function goHome() {
         if (pState.runner?.set && $("practice-runner-card").style.display !== "none") {
           const inp = activeInputEl();
@@ -3727,7 +3733,9 @@
         switchView("view-practice");
         pState.stayedOnHome = true;
         showHomeCard();
-        window.scrollTo({ top: 0, behavior: "smooth" });
+        renderPracticeHome();
+        renderKnowledgeMap();
+        focusHomeAction();
       }
       document.querySelectorAll("[data-home-link]").forEach((btn) => {
         btn.addEventListener("click", goHome);
@@ -4026,8 +4034,10 @@
         const word = !inRunner && !slot?.current_draft && !slot?.completed && dueSpelling();
         if (word) return {skill, title:"One word from memory", reason:"A quick spelling check before practice.",
           label:"Review word", run:() => reviewSpelling(word, continuePractice)};
-        if (set) return {skill, title, reason:`Question ${set.current_idx + 1} of ${set.slots.length}`,
-          label:"Resume practice", run:continuePractice};
+        if (set) return {skill, title, reason:uiLang === "fr"
+          ? `Reprenez à la question ${set.current_idx + 1} sur ${set.slots.length}.`
+          : `Pick up at question ${set.current_idx + 1} of ${set.slots.length}.`,
+          label:uiT("resume_practice", "Resume practice"), run:continuePractice};
         const recallDue = h.learning_path?.recall_counts?.total_due ?? h.due_reviews_count ?? 0;
         if (recallDue > 0 && !warmupDone(h) && hasShortRecall(h)) {
           return {skill, title: uiT("recall_warmup_title", "3-minute recall warm-up"),
@@ -4049,10 +4059,14 @@
           label:"Start practice", run:continuePractice};
         const focus = needsReps(skill);
         const recurring = focus && h.recurring?.skill_id === skill.id && h.recurring.missed_sets >= 2;
-        const reason = recurring ? `Focus on ${h.recurring.error_category.replaceAll("_", " ")} from your recent sets.`
-          : focus ? "Revisit the parts you found difficult."
-          : isSofadSkill(skill) ? skill.title : skill.one_sentence_rule;
-        return {skill, title, reason, label:focus ? "Start focused practice" : "Start practice", run:continuePractice};
+        const fr = uiLang === "fr";
+        const reason = recurring
+          ? `${fr ? "À retravailler" : "Focus on"} ${knowledgeWeakLabel(h.recurring.error_category)}.`
+          : focus ? (fr ? "Reprenez les difficultés de la dernière série sans indice." : "Try the tricky parts of your last set without hints.")
+          : isSofadSkill(skill) && skill.title !== title ? skill.title
+          : (fr ? "Dites votre réponse à voix haute avant de l’écrire." : "Say your answer aloud before you type it.");
+        return {skill, title, reason, label:focus ? (fr ? "Pratique ciblée" : "Start focused practice")
+          : (fr ? "Commencer" : "Start practice"), run:continuePractice};
       }
 
       function renderPracticeHome() {
@@ -4090,6 +4104,9 @@
         $("ph-sub").textContent = next.reason;
         $("btn-practice-continue").textContent = next.label;
         $("btn-practice-continue").disabled = false;
+        document.querySelectorAll("[data-home-link]").forEach(btn => {
+          btn.textContent = `‹ ${uiT("back_to_task", "Back to my next step")}`;
+        });
         const hideSkillActions = Boolean(h.all_skills_done && !activeSet);
         if ($("ph-familiar-wrap")) $("ph-familiar-wrap").style.display = hideSkillActions ? "none" : "block";
         if ($("btn-practice-testout")) $("btn-practice-testout").style.display = hideSkillActions ? "none" : "inline-block";
@@ -4124,11 +4141,6 @@
         if ($("ph-meta-recall")) {
           $("ph-meta-recall").style.display = recallTotal > 0 ? "inline-flex" : "none";
           $("ph-meta-recall").textContent = recallTotal > 0 ? `${recallTotal} due recall` : "";
-        }
-        if ($("home-path-sequence-note")) {
-          const bandLabel = bandLabelFor($("band-select").value);
-          const progress = $("band-progress-label")?.textContent || "0 / 0 skills mastered";
-          $("home-path-sequence-note").textContent = `${bandLabel} · ${progress}${recallTotal > 0 ? ` · ${recallTotal} ${uiLang === "fr" ? "rappel" : "due recall"}` : ""}`;
         }
         const streak = h.retrieval_streak;
         if ($("ph-meta-streak")) {
@@ -5638,7 +5650,7 @@
                 <div class="module-step-label">2 · Practice</div>
                 <strong>${escapeHtml(step.title || "")}</strong>
                 <div class="lesson-note">${escapeHtml(pathStatusLabel(step.status))} · ${step.sets_completed || 0} sets · ${step.exercise_count || 0} exercises</div>
-                <div class="lesson-nav"><button type="button" class="btn primary" data-path-action="practice" data-skill="${escapeHtml(step.skill_id || "")}">Practice</button></div>
+                <div class="lesson-nav"><button type="button" class="btn" data-path-action="practice" data-skill="${escapeHtml(step.skill_id || "")}">Practice</button></div>
               </div>`;
             }
             if (step.kind === "recall") {
@@ -5703,7 +5715,7 @@
             ${seqHtml}
             ${realHtml}
             <div style="margin-top:0.55rem;">
-              <button type="button" class="btn primary" data-path-action="practice" data-skill="${escapeHtml(stop.skill_id || "")}">${escapeHtml(stop.label || "Practice")}</button>
+              <button type="button" class="btn" data-path-action="practice" data-skill="${escapeHtml(stop.skill_id || "")}">${escapeHtml(stop.label || "Practice")}</button>
             </div>`;
         } else if (kind === "listening") {
           el.innerHTML = `<div class="meta-row">
@@ -5713,7 +5725,7 @@
             <div style="font-size:0.9rem;">${escapeHtml(stop.reason || "")}</div>
             ${pathTagChips(stop.tags)}
             <div style="margin-top:0.5rem;">
-              <button type="button" class="btn primary" data-path-action="listen">${escapeHtml(stop.label || "Listen now")}</button>
+              <button type="button" class="btn" data-path-action="listen">${escapeHtml(stop.label || "Listen now")}</button>
             </div>`;
         } else if (kind === "speaking") {
           el.innerHTML = `<div class="meta-row">
@@ -5723,7 +5735,7 @@
             <div style="font-size:0.9rem;">${escapeHtml(stop.prompt || stop.reason || "")}</div>
             <div class="lesson-note">Objective: ${escapeHtml(stop.objective_id || "")}</div>
             <div style="margin-top:0.5rem;">
-              <button type="button" class="btn primary" data-path-action="speak">${escapeHtml(stop.label || "Speak 60s")}</button>
+              <button type="button" class="btn" data-path-action="speak">${escapeHtml(stop.label || "Speak 60s")}</button>
             </div>`;
         } else if (kind === "reading") {
           const wb = stop.workbook_page
@@ -5734,7 +5746,7 @@
             </div>
             <div class="lesson-note">${escapeHtml(stop.source_ref || "")}</div>
             <div style="margin-top:0.5rem;display:flex;gap:0.45rem;flex-wrap:wrap;">
-              ${stop.content_id ? `<button type="button" class="btn primary" data-path-action="reading" data-id="${escapeHtml(stop.content_id)}">Open reading</button>` : ""}
+              ${stop.content_id ? `<button type="button" class="btn" data-path-action="reading" data-id="${escapeHtml(stop.content_id)}">Open reading</button>` : ""}
               ${wb}
             </div>`;
         }
@@ -6419,6 +6431,7 @@
         }
         showHomeCard();
         await loadPracticeHome();
+        focusHomeAction();
       });
       $("btn-runner-help").addEventListener("click", async () => {
         const lc = $("runner-learn-card");
@@ -6658,7 +6671,7 @@
       });
 
       window.addEventListener("keydown", (e) => {
-        if (workbook.open || noteDialog.open || $("spelling-review").open) return;
+        if (e.defaultPrevented || document.querySelector("dialog[open]")) return;
         if (!$("view-practice").classList.contains("active")) return;
         if (!loginOverlay.classList.contains("hidden")) return;
         if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -6810,17 +6823,12 @@
           tab_map: "Carte du programme (A1–C2)",
           tab_gaps: "Lacunes de contenu / file",
           speak_eyebrow: "Production orale — Parler à voix haute",
-          paths: "Parcours",
-          paths_note: "Seule la prochaine étape utile est affichée ; le reste attend que vous en ayez besoin.",
+          plan_details: "Plan et progrès",
+          back_to_task: "Retour à ma prochaine étape",
+          resume_practice: "Reprendre la série",
           path_sequence_eyebrow: "Parcours d'apprentissage",
-          path_sequence_title: "Continuer votre séquence",
-          path_sequence_note: "Parcours, objectifs d'exercice et rappel.",
           path_listen_eyebrow: "Écouter et lire",
-          path_listen_title: "Audio, lecture et oral",
-          path_listen_note: "Balados, lectures, oral et phrases enregistrées.",
           path_tools_eyebrow: "Progrès et outils",
-          path_tools_title: "Progrès, cartes et notes",
-          path_tools_note: "Notes d'oral, carte du programme, objectifs et lacunes de contenu.",
           back_home: "‹ Accueil",
           tools: "Outils",
           auto_play_audio: "Lecture audio automatique",
@@ -6906,7 +6914,7 @@
           needs_review: "À revoir",
           sets_short: "séries",
           weak_point: "Point faible",
-          select_next_up: "Prochaine étape",
+          select_next_up: "Repérer la compétence suggérée",
           listen_typing_prompt: "Écoutez. Tapez la partie manquante ou la phrase complète.",
           sound_pair_note: "Un espace entre les mots suffit.",
           writing_pending: "Maîtrise écrite en attente · trop peu d'invites",
@@ -6971,7 +6979,7 @@
           imm_recalled_btn: "J'ai écouté · rappeler un mot",
           knowledge_map_title: "Votre carte des connaissances",
           knowledge_pick_hint: "Sélectionnez un nœud pour voir ce que vous savez et la suite.",
-          knowledge_map_hint: "Les orbites intérieures sont les niveaux inférieurs ; la taille du nœud marque la compétence actuelle ou suivante. Sélectionnez un nœud pour voir la maîtrise et l'objectif.",
+          knowledge_map_hint: "Sélectionnez une compétence pour voir vos progrès. Les premiers niveaux sont au centre.",
           knowledge_map_aria: "Carte des connaissances des compétences par niveau et statut",
           knowledge_legend: "Légende de la carte des connaissances",
           active: "actif",
@@ -7493,14 +7501,6 @@
             if ($("home-reader-meta")) {
               $("home-reader-meta").textContent = `${marginPhrases.length} saved phrase${marginPhrases.length === 1 ? "" : "s"} in FSRS · 106 SOFAD textbook & Magazine sections.`;
             }
-          }
-          if ($("home-path-listen-note")) {
-            const fr = uiLang === "fr";
-            const parts = [];
-            if (immState.podcasts.length) parts.push(`${immState.podcasts.length} ${fr ? "extraits de balado" : "podcast clips"}`);
-            if (marginPhrases.length) parts.push(`${marginPhrases.length} ${fr ? (marginPhrases.length === 1 ? "phrase enregistrée" : "phrases enregistrées") : (marginPhrases.length === 1 ? "saved phrase" : "saved phrases")}`);
-            parts.push(fr ? "106 sections de manuel et magazine" : "106 textbook & magazine sections");
-            $("home-path-listen-note").textContent = parts.join(" · ");
           }
         } catch (_) {}
       }
