@@ -1164,7 +1164,7 @@
 
           <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;">
             <button id="btn-ex-check" class="btn primary">Check (Enter)</button>
-            <button id="btn-ex-hint" class="btn">Hint</button>
+            <button id="btn-ex-hint" class="btn" aria-controls="ex-hint-box" aria-keyshortcuts="Alt+H">Hint</button>
             <button id="btn-ex-chat-toggle" type="button" class="btn">Ask about this</button>
             <button type="button" class="btn" data-note data-i18n="note">Feedback</button>
             <button id="btn-ex-defer-advance" type="button" class="btn" style="display:none;background:#eaf1e4;border-color:#b7c9ad;color:#2f5d43;">Move on &amp; defer rest</button>
@@ -1197,12 +1197,14 @@
         <h2 class="hero-title" id="sum-title">Summary</h2>
         <p class="hero-sub" id="sum-message"></p>
         <p id="sum-recap" class="lesson-note" style="max-width:46ch;margin:0 auto 1.1rem;"></p>
-        <button id="btn-sum-continue" class="btn primary">Finish session (Enter)</button>
+        <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:0.5rem;margin-bottom:0.9rem;" id="sum-badges"></div>
+        <div class="lesson-nav" style="justify-content:center;flex-wrap:wrap">
+          <button id="btn-sum-next" class="btn primary">Next step</button>
+          <button id="btn-sum-continue" class="btn">Finish session (Enter)</button>
+        </div>
         <details id="sum-options">
           <summary>Other options</summary>
-          <div style="display:flex;flex-wrap:wrap;gap:0.5rem;margin-bottom:0.9rem;" id="sum-badges"></div>
           <div style="display:flex;flex-wrap:wrap;gap:0.6rem;margin-top:0.8rem">
-          <button id="btn-sum-next" class="btn">Next step</button>
           <button id="btn-sum-own-sentence" type="button" class="btn">Write your own sentence (AI check)</button>
           <button id="btn-sum-more-reps" class="btn">More reps on this skill</button>
           <button id="btn-sum-podcast" type="button" class="btn">Active podcast drill</button>
@@ -2194,7 +2196,7 @@
           await res.json().catch(() => ({}));
           $("passphrase-input").value = "";
           state.dailyLoaded = false;
-          await loadPracticeHome();
+          await loadHomeWithCompanion();
           if ($("view-tools").classList.contains("active") && $("more-progress")?.open) {
             await loadTutorDiff();
           }
@@ -2283,7 +2285,7 @@
         if (!details) return;
         details.addEventListener("toggle", (event) => {
           if (event.target !== details) return;
-          if (details.open) load();
+          if (details.open && $("view-tools").classList.contains("active")) load();
         });
       });
 
@@ -2906,11 +2908,13 @@
             ? `Terminer la série en cours (${q}/${total})`
             : `Finish current set (Q${q} of ${total})`;
         }
-        if (recallTotal > 0) {
-          if (fr) {
-            return `${recallTotal} rappel${recallTotal === 1 ? "" : "s"} dû${recallTotal === 1 ? "" : "s"} d'abord (~3 min)`;
-          }
-          return `${recallTotal} due recall${recallTotal === 1 ? "" : "s"} first (~3 min)`;
+        if (warmupDone(h)) {
+          return fr ? "Échauffement terminé · les autres rappels restent dans le parcours"
+            : "Warm-up done · any remaining reviews stay in Learning path";
+        }
+        if (recallTotal > 0 && hasShortRecall(h)) {
+          return fr ? "Un court échauffement, puis la leçon si vous voulez"
+            : "One short warm-up, then optional practice";
         }
         if (cfg.todayDone) {
           return uiT("target_today_done", "Recall done — practice or read if you want");
@@ -3654,6 +3658,9 @@
         if (!pState.runner?.set) return;
         const runner = pState.runner;
         if (runner.set.slots[runner.set.current_idx]?.completed) return;
+        if (partialFlags?.used_hint_or_example && attemptClock) {
+          attemptClock.hint ??= Math.round(performance.now() - attemptClock.start);
+        }
         Object.assign(pState.assistance, partialFlags || {});
         if (partialFlags?.used_hint_or_example) pState.usedHint = true;
         updateAssistBadge();
@@ -3682,6 +3689,7 @@
       }
 
       function switchView(viewId) {
+        if (viewId !== "view-practice") attemptClock = null;
         document.body.dataset.activeView = viewId;
         if (viewId !== "view-practice") {
           resetPracticeAudio();
@@ -3992,6 +4000,20 @@
         return runner?.set?.skill_id || runner?.skill?.id;
       }
 
+      // This only changes the next suggestion in this tab; due dates stay server-owned.
+      function warmupDone(h) {
+        return Boolean(h?.plan_date && sessionStorage.getItem("recall:warmup") === h.plan_date);
+      }
+
+      function finishWarmup() {
+        if (pState.home?.plan_date) sessionStorage.setItem("recall:warmup", pState.home.plan_date);
+      }
+
+      function hasShortRecall(h) {
+        const queue = h.learning_path?.recall_queue || [];
+        return !queue.length || queue.some(item => item.kind !== "chat_focus");
+      }
+
       // Both surfaces use the same live set and the same start action.
       function nextPractice() {
         const h = pState.home;
@@ -4007,17 +4029,10 @@
         if (set) return {skill, title, reason:`Question ${set.current_idx + 1} of ${set.slots.length}`,
           label:"Resume practice", run:continuePractice};
         const recallDue = h.learning_path?.recall_counts?.total_due ?? h.due_reviews_count ?? 0;
-        if (recallDue > 0) {
-          const counts = h.learning_path?.recall_counts;
-          const parts = [];
-          if (counts?.content) parts.push(`${counts.content} ${uiT("content_recall_short", "content")}`);
-          if (counts?.comprehension) parts.push(`${counts.comprehension} ${uiT("comprehension_short", "podcast comprehension")}`);
-          if (counts?.saved_phrases) parts.push(`${counts.saved_phrases} ${counts.saved_phrases === 1 ? uiT("saved_phrase_singular", "saved phrase") : uiT("saved_phrases_plural", "saved phrases")}`);
-          if (counts?.chat) parts.push(`${counts.chat} ${uiT("from_questions_short", "from questions")}`);
-          if (counts?.practice) parts.push(`${counts.practice} ${uiT("practice_short", "practice")}`);
+        if (recallDue > 0 && !warmupDone(h) && hasShortRecall(h)) {
           return {skill, title: uiT("recall_warmup_title", "3-minute recall warm-up"),
-            reason: parts.length ? `${uiT("due_now", "Due now")}: ${parts.join(" · ")}. ${uiT("recall_try_first", "Try it before seeing a reminder.")}`
-              : uiT("recall_try_first", "Try it before seeing a reminder."),
+            reason: uiLang === "fr" ? "Retrouvez jusqu’à 5 réponses de mémoire avant de consulter les indices."
+              : "Try up to 5 items from memory before using a hint.",
             label: uiT("start_recall_3min", "Start 3-min recall"),
             run: () => openRecallQueue(null, null, { opener: true })};
         }
@@ -4316,7 +4331,15 @@
         return ordered;
       }
 
+      // Sample only uninterrupted first attempts. This is elapsed time,
+      // never a countdown or evidence used to determine the grade.
+      let attemptClock = null;
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) attemptClock = null;
+      });
+
       function renderRunner() {
+        attemptClock = null;
         const r = pState.runner;
         if (!r || !r.set || !r.exercise || !r.skill) return;
         resetPracticeAudio();
@@ -4518,6 +4541,7 @@
         $("btn-ex-reveal").style.display = "none";
         $("btn-ex-reveal").textContent = "";
         $("btn-ex-hint").style.display = set.mode === "test_out" || !ex.hint || hasListeningHint(r) ? "none" : "inline-block";
+        syncHintButton();
         $("btn-ex-defer-advance").style.display = canEarlyAdvanceNow(set) ? "inline-block" : "none";
         pState.awaitingAdvance = Boolean(slot.completed);
         activeInputEl().readOnly = pState.awaitingAdvance;
@@ -4525,6 +4549,10 @@
         pState.awaitingSelfCheck = false;
         if (pState.autoPlayCorrect && ex.prompt_audio) {
           playPracticeAudio(ex.prompt_audio, $("btn-ex-listen"), { auto: true });
+        }
+        if (!document.hidden && !slot.first_attempt_done && !slot.current_draft &&
+            !slot.is_remediation && !slot.is_requeued_error && !pState.usedHint) {
+          attemptClock = { start: performance.now() };
         }
         focusPracticeInput();
       }
@@ -4574,12 +4602,16 @@
         pState.inFlight = true;
         const reqId = `req_${Date.now()}_${++pState.reqCounter}`;
         const slotIdx = pState.runner.set.current_idx;
+        const clock = attemptClock;
+        attemptClock = null;
         try {
           const res = await apiFetch("/api/practice/check", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               response_text: val,
+              first_check_ms: clock ? Math.round(performance.now() - clock.start) : undefined,
+              first_hint_ms: clock?.hint,
               used_hint: pState.usedHint,
               self_check_passed: selfCheckPassed,
               request_id: reqId,
@@ -4960,16 +4992,21 @@
             </div>
             ${pState.explanation ? `<div class="lesson-note" style="margin-bottom:0.5rem;color:var(--text);"><strong>Why:</strong> ${escapeHtml(pState.explanation)}</div>` : ""}
             <div style="display:flex;flex-wrap:wrap;gap:0.5rem;">
-              <button type="button" class="btn primary" id="btn-self-ok">${isUncertain ? "My wording fits — Continue" : "Complete by self-assessment"}</button>
+              <button type="button" class="btn" id="btn-self-ok">${isUncertain ? "My wording fits — Continue" : "Complete by self-assessment"}</button>
+              ${grade.model_answer ? `<button type="button" class="btn primary" id="btn-self-memory">${uiLang === "fr" ? "Masquer et réécrire de mémoire" : "Hide and rewrite from memory"}</button>` : ""}
               <button type="button" class="btn" id="btn-self-retry">Revise &amp; try again</button>
             </div>`;
           appendAnswerAudioControl($("model-answer-card"));
           $("btn-self-ok").addEventListener("click", () => submitCheck(true));
-          $("btn-self-retry").addEventListener("click", () => {
+          const revise = (clear) => {
             pState.awaitingSelfCheck = false;
             fb.style.display = "none";
+            if (clear) activeInputEl().value = "";
+            if (grade.model_answer) persistAssist({ revealed_solution: true }, activeInputEl().value);
             focusPracticeInput();
-          });
+          };
+          $("btn-self-retry").onclick = () => revise(false);
+          if ($("btn-self-memory")) $("btn-self-memory").onclick = () => revise(true);
           return;
         }
 
@@ -5024,6 +5061,7 @@
         const expectedHtml = showDiffNow && parts.length
           ? `<div class="lesson-note"><strong>${escapeHtml(uiT("answer_in_parts", "Build it in parts"))}</strong></div>
             <ol class="sentence-parts" lang="fr">${parts.map((part) => `<li>${escapeHtml(part)}</li>`).join("")}</ol>
+            <button type="button" id="rehearse-parts" class="btn">${uiLang === "fr" ? "Répéter une partie à la fois" : "Rehearse one part at a time"}</button>
             <details class="sentence-whole"><summary>${escapeHtml(uiT("show_whole_sentence", "Show whole sentence"))}</summary>${repairSentence}</details>`
           : repairSentence;
         const ownBtn = isOwnSentenceEligible(pState.runner?.exercise)
@@ -5058,6 +5096,27 @@
         if (showDiffNow) {
           appendAnswerAudioControl($("fb-reveal-audio-slot"));
           maybeAutoPlayAnswerAudio();
+          const rehearse = $("rehearse-parts");
+          if (rehearse) {
+            let index = 0;
+            const retry = $("retry-memory");
+            rehearse.onclick = () => {
+              resetPracticeAudio();
+              const fr = uiLang === "fr";
+              fb.innerHTML = `<div class="feedback-title">${fr ? "Dites les parties de mémoire, puis ajoutez celle-ci" : "Say the earlier parts from memory, then add this one"} · ${index + 1}/${parts.length}</div>
+                <p lang="fr" id="part-cue" aria-live="polite"></p>`;
+              $("part-cue").textContent = parts[index++];
+              if (index < parts.length) {
+                rehearse.textContent = uiT("next", "Next");
+                fb.append(rehearse);
+                rehearse.focus();
+              } else {
+                retry.textContent = fr ? "Masquer et écrire la phrase" : "Hide and write the whole sentence";
+                fb.append(retry);
+                retry.focus();
+              }
+            };
+          }
           const ref = workbookRef(pState.runner);
           if (ref) {
             const check = document.createElement("button");
@@ -5120,6 +5179,8 @@
           if (!res.ok) return;
           const data = await res.json();
           if (data.finished) {
+            if (pState.runner.set.mode === "delayed_review") finishWarmup();
+            pState.awaitingAdvance = false;
             completedSkill = pState.home.skills.find(s => s.id === ownerId()) || pState.runner.skill;
             pState.runner = null;
             pState.home.active_runner = null;
@@ -5144,16 +5205,21 @@
         $("sum-options").open = false;
         $("btn-sum-read").hidden = !isSofadSkill(completedSkill);
         $("btn-sum-read").onclick = () => openLesson(completedSkill);
-        $("sum-eyebrow").textContent = sum.should_advance && !sum.advanced
+        const delayed = sum.mode === "delayed_review";
+        $("sum-eyebrow").textContent = delayed
           ? uiT("delayed_review", "Delayed review")
           : uiT("session_complete", "Session complete");
-        $("sum-title").textContent = sum.should_advance && !sum.advanced ? uiT("recalled_without_help", "Recalled without help") : sum.verified_mastery
+        $("sum-title").textContent = delayed ? uiT("recall_warmup_complete", "Warm-up complete") : sum.verified_mastery
           ? uiT("ready_next_skill", "Ready for the next skill")
           : sum.advanced
           ? uiT("moved_forward", "Moved forward (independent mastery pending)")
           : uiT("review_rule_retry", "Review the rule, then try it from memory");
-        $("sum-message").textContent = sum.summary_message || "";
-        if (!sum.should_advance && focus) {
+        $("sum-message").textContent = delayed
+          ? (uiLang === "fr" ? "Passez à la leçon ou arrêtez ici. Les rappels restent dans le parcours."
+            : "Continue with your lesson or stop here. Remaining reviews stay in Learning path.")
+          : sum.summary_message || "";
+        const repair = !delayed && !sum.should_advance && focus?.exercise_id;
+        if (repair) {
           const cues = {
             listen_gap: ["Listen for the missing words", "listening blanks", "Listen once without reading. Type just the missing part, then replay to check."],
             dictation: ["Rebuild a sentence by ear", "dictations", "Listen for the whole idea, then write the sentence before you replay it."],
@@ -5169,7 +5235,7 @@
             ? `Start with the item you needed help or another try on. ${cue}`
             : `You got ${focus.unaided} of ${focus.attempts} ${label} right on the first try without help. ${cue}`;
         }
-        const recapRule = completedSkill?.one_sentence_rule || "";
+        const recapRule = delayed ? "" : completedSkill?.one_sentence_rule || "";
         $("sum-recap").textContent = recapRule
           ? (uiLang === "fr"
             ? `Récapitulatif : dites une phrase à voix haute avec « ${recapRule} ».`
@@ -5188,9 +5254,13 @@
         const recommendation = nextPractice();
         const nextBtn = $("btn-sum-next");
         if (nextBtn) {
-          nextBtn.hidden = !recommendation?.run;
-          nextBtn.textContent = recommendation ? `${uiT("next_step", "Next step")}: ${recommendation.label}` : uiT("next_step", "Next step");
-          nextBtn.onclick = () => recommendation?.run?.();
+          nextBtn.hidden = !repair && !recommendation?.run;
+          nextBtn.textContent = repair
+            ? (uiLang === "fr" ? "Retravailler la difficulté" : "Practise the missed pattern")
+            : `${uiT("next_step", "Next step")}: ${recommendation.label}`;
+          nextBtn.onclick = repair
+            ? () => startPractice(sum.skill_id, "targeted", false, repair)
+            : recommendation.run;
         }
         $("btn-sum-own-sentence").onclick = openOwnSentenceDialog;
         $("btn-sum-more-reps").onclick = () => startPractice(sum.skill_id, "more_reps");
@@ -5842,6 +5912,7 @@
         const state = recallState;
         const results = state.results;
         const answered = results.length;
+        if (state.opener && answered) finishWarmup();
         const unaided = results.filter((r) => r.unaided).length;
         const remaining = Math.max(0, state.remainingDue || 0);
         $("recall-heading").textContent = state.opener
@@ -5849,8 +5920,9 @@
           : uiT("recall_complete", "Recall complete");
         const meta = [];
         if (answered) meta.push(`${answered} ${uiT("recalled_items", answered === 1 ? "item" : "items")}`);
-        if (answered) meta.push(`${unaided} ${uiT("unaided", "unaided")}`);
-        if (remaining) meta.push(`${remaining} ${uiT("still_due", "still due")}`);
+        const checked = results.filter(r => r.kind === "content").length;
+        if (checked) meta.push(`${unaided}/${checked} ${uiT("unaided", "unaided")}`);
+        if (answered > checked) meta.push(`${answered - checked} ${uiT("metric_self", "self-assessed")}`);
         const elapsed = state.startedAt ? Math.max(0, Math.round((Date.now() - state.startedAt) / 1000)) : 0;
         const timeLabel = elapsed >= 10 ? ` · ${elapsed < 60 ? `${elapsed}s` : `${Math.round(elapsed / 60)} min`}` : "";
         $("recall-body").innerHTML = `<div class="lesson-note" id="recall-summary-meta">${escapeHtml(meta.join(" · ") || uiT("recall_nothing", "Nothing due."))}${timeLabel}</div>
@@ -6019,30 +6091,49 @@
           const card = body.querySelector(".comprehension-q");
           if (card) wireComprehensionCard(card, item.clip_id, item, {
             onGraded: (data) => {
-              recordRecallResult("comprehension", Number(data?.grade) >= 3 && data?.verdict !== "self_assessed_retry");
+              recordRecallResult("comprehension", false);
               advanceRecall();
               loadPracticeHome();
             },
           });
         } else if (item.kind === "saved_phrase") {
-          body.innerHTML = `${metaLine}<div class="lesson-note">${escapeHtml(item.source_ref || uiT("saved_phrase", "Saved phrase"))}</div>
-            <p lang="fr" style="font-size:1.15rem;font-weight:700;margin:0.45rem 0 0.25rem;">${escapeHtml(item.french_phrase || "")}</p>
-            <div style="color:var(--muted);">${escapeHtml(item.english_gloss || "")}</div>
-            <div class="lesson-note" style="margin-top:0.45rem;">${escapeHtml(uiT("say_from_memory_rate", "Say it from memory, then rate the recall."))}</div>
+          const fr = uiLang === "fr";
+          body.innerHTML = `${metaLine}<div class="lesson-note">${fr ? "Dites la phrase en français de mémoire." : "Say the phrase in French from memory."}</div>
+            <p>${escapeHtml(item.english_gloss || item.source_ref || uiT("saved_phrase", "Saved phrase"))}</p>
+            <button type="button" class="btn primary" id="recall-reveal-phrase">${fr ? "Comparer ma réponse" : "Check my answer"}</button>
+            <div id="recall-phrase-check" hidden>
+            <p lang="fr" style="font-size:1.15rem;font-weight:700;margin:0.45rem 0 0.25rem;"></p>
+            <div class="lesson-note">${fr ? "Avez-vous retrouvé la phrase avant de la voir ?" : "How well did you recall it before looking?"}</div>
             <div style="display:flex;flex-wrap:wrap;gap:0.45rem;margin-top:0.55rem;">
               <button type="button" class="btn" data-recall-rate="1">${escapeHtml(uiT("again", "Again"))}</button>
               <button type="button" class="btn" data-recall-rate="2">${escapeHtml(uiT("hard", "Hard"))}</button>
-              <button type="button" class="btn primary" data-recall-rate="3">${escapeHtml(uiT("good", "Good"))}</button>
+              <button type="button" class="btn" data-recall-rate="3">${escapeHtml(uiT("good", "Good"))}</button>
               <button type="button" class="btn" data-recall-rate="4">${escapeHtml(uiT("easy", "Easy"))}</button>
-            </div>`;
-          body.querySelectorAll("[data-recall-rate]").forEach((btn) => {
+            </div><div role="status" id="phrase-save-status"></div></div>`;
+          const ratings = body.querySelectorAll("[data-recall-rate]");
+          $("recall-reveal-phrase").onclick = () => {
+            $("recall-reveal-phrase").remove();
+            const panel = $("recall-phrase-check");
+            panel.querySelector("p").textContent = item.french_phrase || "";
+            panel.hidden = false;
+            ratings[0].focus();
+          };
+          $("recall-reveal-phrase").focus();
+          ratings.forEach((btn) => {
             btn.onclick = async () => {
-              await apiFetch(`/api/missed-phrases/${encodeURIComponent(item.phrase_id)}/review`, {
+              ratings.forEach(b => { b.disabled = true; });
+              const res = await apiFetch(`/api/missed-phrases/${encodeURIComponent(item.phrase_id)}/review`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ grade: Number(btn.dataset.recallRate) }),
-              });
-              recordRecallResult("phrase", Number(btn.dataset.recallRate) >= 3);
+              }).catch(() => null);
+              if (state !== recallState || !btn.isConnected) return;
+              if (!res?.ok) {
+                ratings.forEach(b => { b.disabled = false; });
+                $("phrase-save-status").textContent = uiT("could_not_save_retry", "Couldn’t save your answer. Retry.");
+                return;
+              }
+              recordRecallResult("phrase", false);
               advanceRecall();
             };
           });
@@ -6094,9 +6185,17 @@
         let remainingDue = 0;
         if (opts.onlyCustom && customItem) {
           visible = [customItem];
-        } else if (opts.opener && visible.length > RECALL_OPENER_MAX_ITEMS) {
-          remainingDue = visible.length - RECALL_OPENER_MAX_ITEMS;
-          visible = visible.slice(0, RECALL_OPENER_MAX_ITEMS);
+        } else if (opts.opener) {
+          // A practice group is itself a capped review set. Never append a
+          // full set (including chat follow-ups) to a short recall session.
+          visible = items.filter(item => !["practice_review", "chat_focus"].includes(item.kind))
+            .slice(0, RECALL_OPENER_MAX_ITEMS);
+          if (!visible.length) {
+            const group = items.find(item => item.kind === "practice_review");
+            if (group) startPractice(group.skill_id, "delayed_review", false);
+            return;
+          }
+          remainingDue = totalDue - visible.length;
         }
         recallState = {
           items: visible,
@@ -6278,7 +6377,8 @@
           pState.runner = pState.home.active_runner;
           renderRunner();
         } else if (pState.home?.all_skills_done) {
-          if ((pState.home.learning_path?.recall_counts?.total_due ?? pState.home.due_reviews_count ?? 0) > 0) {
+          if (!warmupDone(pState.home) && hasShortRecall(pState.home) &&
+              (pState.home.learning_path?.recall_counts?.total_due ?? pState.home.due_reviews_count ?? 0) > 0) {
             openRecallQueue(null, null, { opener: true });
           } else {
             startPractice("ep4_s3_timetable_appointment_task", "more_reps", true);
@@ -6344,14 +6444,22 @@
         await persistAssist({ exposed_choices: true });
         focusPracticeInput();
       });
-      $("btn-ex-hint").addEventListener("click", async () => {
-        const hint = pState.runner?.exercise?.hint;
-        if (!hint) return;
-        pState.usedHint = true;
-        $("ex-hint-box").textContent = hint;
-        $("ex-hint-box").style.display = "block";
-        await persistAssist({ used_hint_or_example: true });
-        focusPracticeInput();
+      function syncHintButton() {
+        const open = $("ex-hint-box").style.display !== "none";
+        $("btn-ex-hint").setAttribute("aria-expanded", String(open));
+        $("btn-ex-hint").textContent = (open ? (uiLang === "fr" ? "Masquer l’indice" : "Hide hint") : uiT("hint", "Hint")) + " (Alt+H)";
+      }
+      $("btn-ex-hint").addEventListener("click", () => {
+        const hint = exerciseHintText(pState.runner?.exercise);
+        if (!hint || pState.inFlight || pState.awaitingAdvance) return;
+        const box = $("ex-hint-box");
+        const show = box.style.display === "none";
+        box.textContent = show ? hint : "";
+        box.style.display = show ? "block" : "none";
+        syncHintButton();
+        const input = activeInputEl();
+        if (show) persistAssist({ used_hint_or_example: true }, input.value);
+        input.focus();
       });
       $("btn-ex-defer-advance").addEventListener("click", () => advancePractice(false, true));
       $("btn-ex-reveal").addEventListener("click", async () => {
@@ -6536,6 +6644,11 @@
       // Enter-key flow for effortless 50-rep keyboard practice
       [$("ex-text-input"), $("ex-textarea-input")].forEach((el) => {
         el.addEventListener("keydown", (e) => {
+          if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === "KeyH" && $("btn-ex-hint").offsetWidth) {
+            e.preventDefault();
+            if (!e.repeat) $("btn-ex-hint").click();
+            return;
+          }
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             if (pState.awaitingSelfCheck) return;
@@ -6976,7 +7089,7 @@
           if (ta) ta.placeholder = uiT("type_response_placeholder", "Write your French response…");
           if ($("ex-chat-input")) $("ex-chat-input").placeholder = uiT("chat_placeholder", "Ask a grammar or usage question…");
           if ($("btn-ex-check")) $("btn-ex-check").textContent = pState.awaitingAdvance ? uiT("next", "Next") : uiT("check", "Check");
-          if ($("btn-ex-hint")) $("btn-ex-hint").textContent = uiT("hint", "Hint");
+          syncHintButton();
           if ($("btn-ex-chat-toggle")) $("btn-ex-chat-toggle").textContent = uiT("ask_about_this", "Ask about this");
           if ($("btn-ex-defer-advance")) $("btn-ex-defer-advance").textContent = uiT("move_on_defer", "Move on & defer rest");
           if ($("btn-ex-toggle-transcript")?.style.display !== "none") {
@@ -8282,6 +8395,7 @@
           $("note-text").value = draft.text;
           if (draft.category) $("note-category").value = draft.category;
         }
+        attemptClock = null;
         noteDialog.showModal();
       }
       document.querySelectorAll("[data-note]").forEach(btn => btn.onclick = openFeedbackDialog);
@@ -9078,7 +9192,11 @@
         }
       }
 
-      loadPracticeHome().then(() => refreshHomeCompanion());
+      async function loadHomeWithCompanion() {
+        await loadPracticeHome();
+        if (loginOverlay.classList.contains("hidden")) refreshHomeCompanion();
+      }
+      loadHomeWithCompanion();
     })();
   </script>
 </body>

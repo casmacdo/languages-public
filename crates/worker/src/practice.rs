@@ -694,6 +694,8 @@ struct CheckPracticeBody {
     request_id: Option<String>,
     slot_index: Option<usize>,
     assistance: Option<AssistanceFlags>,
+    first_hint_ms: Option<u32>,
+    first_check_ms: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -818,7 +820,22 @@ pub async fn handle_practice_check(mut req: Request, ctx: RouteContext<()>) -> R
                     && !updated_slot.is_remediation,
                 now,
             )?);
-            let assist_json = serde_json::to_string(&upd.assistance).ok();
+            // Optional client observations belong to the attempt only, never
+            // to the grading flags, active set, or memory update.
+            let mut detail = json!(upd.assistance);
+            if let Some(check) = payload
+                .first_check_ms
+                .filter(|&ms| upd.is_first_attempt && ms <= 180_000)
+            {
+                detail["first_check_ms"] = json!(check);
+                if let Some(hint) = payload
+                    .first_hint_ms
+                    .filter(|&ms| upd.assistance.used_hint_or_example && ms <= check)
+                {
+                    detail["first_hint_ms"] = json!(hint);
+                }
+            }
+            let assist_json = serde_json::to_string(&detail).ok();
             let tt_str = ex.effective_task_type().as_str();
             writes.push(db::prepare_practice_attempt(
                 &db,
