@@ -1404,7 +1404,12 @@ pub async fn build_learning_path(db: &D1Database, input: PathHomeInput<'_>) -> R
         }
     }
 
-    let ordered_recall = order_recall_queue(recall_items_for_order);
+    let ordered_recall = order_recall_queue(
+        recall_items_for_order,
+        input.memory,
+        now,
+        input.current_skill_id,
+    );
     let mut recall_queue: Vec<Value> = Vec::new();
     let mut emitted_practice_skills: HashSet<String> = HashSet::new();
     for item in &ordered_recall {

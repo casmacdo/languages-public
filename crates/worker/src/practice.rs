@@ -591,8 +591,9 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
     let mode = payload.mode.unwrap_or(PracticeMode::Standard);
 
     let target_skill_id = payload.skill_id.unwrap_or_else(|| {
+        let current = determine_current_skill_id(&cur, &state_map, active_qc_level);
         if mode == PracticeMode::DelayedReview {
-            memory
+            let mut due: Vec<_> = memory
                 .iter()
                 .filter(|m| {
                     !m.exercise_id.starts_with("crecall_")
@@ -600,12 +601,13 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
                         && m.next_review_at.is_some_and(|d| d <= now)
                         && find_exercise(&cur, &m.exercise_id).is_some()
                 })
-                .min_by_key(|m| m.next_review_at)
-                .map(|m| m.skill_id.clone())
-                .unwrap_or_else(|| determine_current_skill_id(&cur, &state_map, active_qc_level))
-        } else {
-            determine_current_skill_id(&cur, &state_map, active_qc_level)
+                .collect();
+            tutor_core::practice::path::rank_due_cards(&mut due, now, &current);
+            if let Some(card) = due.first() {
+                return card.skill_id.clone();
+            }
         }
+        current
     });
 
     let existing_row = state_map.get(&target_skill_id);
@@ -650,7 +652,9 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
     let cur_status = existing_row
         .map(|r| SkillStatus::from_str_lossy(&r.status))
         .unwrap_or(SkillStatus::NotStarted);
-    if matches!(cur_status, SkillStatus::NotStarted | SkillStatus::Skipped) {
+    if mode != PracticeMode::DelayedReview
+        && matches!(cur_status, SkillStatus::NotStarted | SkillStatus::Skipped)
+    {
         db::upsert_practice_skill_state(
             &db,
             &db::PracticeSkillStateRow {

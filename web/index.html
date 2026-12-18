@@ -719,14 +719,13 @@
     #view-practice {max-width:68rem; margin:0 auto}
     #view-practice > .card {background:none; border:none; box-shadow:none; padding:0}
     #practice-home-card, #practice-summary-card, #practice-runner-card {max-width:46rem; margin-left:auto; margin-right:auto;}
-    #view-practice > #practice-home-card {margin:0 auto; text-align:center; padding:clamp(1rem,3.5vh,2.4rem) 0; max-width:48rem}
+    #view-practice > #practice-home-card {margin:0 auto; text-align:center; padding:clamp(1rem,calc(30svh - 8rem),12rem) 0 1rem; max-width:48rem}
     #practice-home-card .hero-title {overflow-wrap:anywhere}
     #view-practice #btn-practice-continue {min-height:54px; min-width:min(15rem,100%); font-size:1.125rem; font-weight:650; box-shadow:0 4px 12px #24533d20}
     #btn-practice-continue:focus-visible, #map-return:focus-visible {outline:3px solid var(--accent); outline-offset:4px}
-    #ph-plan {margin:0.65rem auto 0; color:var(--muted); font-size:0.875rem}
-    #ph-plan summary {width:fit-content; margin:auto; padding:0.5rem; cursor:pointer}
+    #ph-plan summary {width:fit-content; margin:auto; padding:0.75rem; cursor:pointer; color:var(--muted); font-size:0.875rem}
     #ph-plan summary:hover {color:var(--accent)}
-    #ph-plan[open] {background:var(--panel); border-radius:1rem; padding-bottom:1rem}
+    #ph-plan .practice-targets {text-align:center; font-size:0.875rem; margin-bottom:1rem}
     #practice-summary-card {margin-top:clamp(2.5rem,10vh,6rem); text-align:center}
     #view-practice .hero-title {font-size:clamp(1.75rem,3.4vw,2.4rem); letter-spacing:-0.045em; line-height:1.12; text-wrap:balance; margin:0 auto 0.55rem}
     #view-practice .hero-sub {margin:0 auto 1rem; font-size:1rem; text-wrap:balance; max-width:46ch}
@@ -987,19 +986,6 @@
         <h2 class="hero-title" id="ph-title">Loading</h2>
         <p class="hero-sub" id="ph-sub"></p>
         <button id="btn-practice-continue" class="btn primary" aria-describedby="ph-title ph-sub" disabled>Continue</button>
-        <details id="ph-plan">
-          <summary><span id="ph-meta-band">A2 / QC 3</span> · <span data-i18n="plan_details">Plan &amp; progress</span></summary>
-          <div class="hero-meta" aria-label="Active plan">
-            <span id="ph-meta-plan" class="badge"></span>
-            <span id="ph-meta-streak" class="badge" style="display:none;"></span>
-            <span id="ph-meta-recall" class="badge" style="display:none;"></span>
-          </div>
-          <div id="ph-targets" class="practice-targets" aria-label="Practice targets">
-            <span id="ph-target-today"></span>
-            <span id="ph-target-week"></span>
-            <span id="ph-target-advance"></span>
-          </div>
-        </details>
       </div>
       <div id="home-companion-strip" class="home-companion-grid" style="display:none;">
         <div class="companion-card" id="home-podcast-card">
@@ -1022,6 +1008,19 @@
         </div>
       </div>
       <div id="home-dashboard">
+        <details id="ph-plan">
+          <summary data-i18n="plan_details">Map &amp; progress</summary>
+          <div class="hero-meta" aria-label="Active plan">
+            <span id="ph-meta-band" class="badge">A2 / QC 3</span>
+            <span id="ph-meta-plan" class="badge"></span>
+            <span id="ph-meta-streak" class="badge" style="display:none;"></span>
+            <span id="ph-meta-recall" class="badge" style="display:none;"></span>
+          </div>
+          <div id="ph-targets" class="practice-targets" aria-label="Practice targets">
+            <span id="ph-target-today"></span>
+            <span id="ph-target-week"></span>
+            <span id="ph-target-advance"></span>
+          </div>
         <nav class="home-paths" aria-label="Explore">
             <button type="button" class="path-card" data-view="view-sequence" id="home-path-sequence">
               <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 5h9a3.5 3.5 0 0 1 0 7H8a3.5 3.5 0 0 0 0 7h9"/></svg>
@@ -1037,6 +1036,7 @@
             </button>
         </nav>
         <div id="knowledge-map-card" class="card knowledge-map-card" hidden></div>
+        </details>
       </div>
       <div id="practice-runner-card" class="card" style="display:none;">
         <div class="runner-top">
@@ -3783,6 +3783,7 @@
 
       function showHomeCard() {
         closeRunnerContext();
+        if ($("practice-home-card").style.display === "none") $("ph-plan").open = false;
         $("practice-home-card").style.display = "block";
         $("practice-runner-card").style.display = "none";
         $("practice-summary-card").style.display = "none";
@@ -4023,7 +4024,7 @@
       }
 
       // Both surfaces use the same live set and the same start action.
-      function nextPractice() {
+      function nextPractice({afterRecall = false} = {}) {
         const h = pState.home;
         const set = h.active_runner?.set;
         const skill = h.skills.find(s => s.id === (set?.skill_id || h.current_skill_id)) || h.skills[0];
@@ -4039,9 +4040,12 @@
           : `Pick up at question ${set.current_idx + 1} of ${set.slots.length}.`,
           label:uiT("resume_practice", "Resume practice"), run:continuePractice};
         const recallDue = h.learning_path?.recall_counts?.total_due ?? h.due_reviews_count ?? 0;
-        if (recallDue > 0 && !warmupDone(h) && hasShortRecall(h)) {
+        if (!afterRecall && recallDue > 0 && !warmupDone(h) && hasShortRecall(h)) {
+          const first = h.learning_path?.recall_queue?.find(item => item.kind !== "chat_focus");
+          const topic = first?.kind === "practice_review" && first.skill_title;
           return {skill, title: uiT("recall_warmup_title", "3-minute recall warm-up"),
-            reason: uiLang === "fr" ? "Retrouvez jusqu’à 5 réponses de mémoire avant de consulter les indices."
+            reason: topic ? (uiLang === "fr" ? `De mémoire : ${topic}` : `From memory: ${topic}`)
+              : uiLang === "fr" ? "Retrouvez jusqu’à 5 réponses de mémoire avant de consulter les indices."
               : "Try up to 5 items from memory before using a hint.",
             label: uiT("start_recall_3min", "Start 3-min recall"),
             run: () => openRecallQueue(null, null, { opener: true })};
@@ -5790,11 +5794,11 @@
 
       function groupedRecallQueue(lp) {
         const queue = lp?.recall_queue || [];
-        const singles = [];
+        const ranked = [];
         const groups = new Map();
         for (const item of queue) {
           if (item.kind !== "practice_review") {
-            singles.push(item);
+            ranked.push(item);
             continue;
           }
           const key = item.skill_id || item.id;
@@ -5811,15 +5815,13 @@
               prompts: [],
             };
             groups.set(key, group);
+            ranked.push(group);
           }
           group.due_count = Math.max(group.due_count + (item.grouped ? 0 : 1), Number(item.due_count || 0));
           if (item.due_at && (!group.due_at || item.due_at < group.due_at)) group.due_at = item.due_at;
           if (item.prompt) group.prompts.push(item.prompt);
         }
-        const practice = [...groups.values()].sort((a, b) =>
-          String(a.due_at || "").localeCompare(String(b.due_at || "")) ||
-          String(a.skill_title || "").localeCompare(String(b.skill_title || "")));
-        return [...singles, ...practice];
+        return ranked;
       }
 
       function recallItemDisplay(item) {
@@ -5937,14 +5939,15 @@
         if (answered > checked) meta.push(`${answered - checked} ${uiT("metric_self", "self-assessed")}`);
         const elapsed = state.startedAt ? Math.max(0, Math.round((Date.now() - state.startedAt) / 1000)) : 0;
         const timeLabel = elapsed >= 10 ? ` · ${elapsed < 60 ? `${elapsed}s` : `${Math.round(elapsed / 60)} min`}` : "";
+        const next = state.opener && !state.onlyCustom ? nextPractice({afterRecall:true}) : null;
         $("recall-body").innerHTML = `<div class="lesson-note" id="recall-summary-meta">${escapeHtml(meta.join(" · ") || uiT("recall_nothing", "Nothing due."))}${timeLabel}</div>
           <p style="font-weight:600;margin:0.45rem 0 0.7rem;">${escapeHtml(remaining ? uiT("recall_remaining_note", "The rest stays queued for later.") : uiT("recall_done_note", "Saved for the next spaced review."))}</p>
           <div class="lesson-nav" style="justify-content:flex-start;gap:0.5rem;flex-wrap:wrap;">
-            ${state.opener && !state.onlyCustom ? `<button type="button" id="recall-continue-practice" class="btn primary">${escapeHtml(uiT("start_today_practice", "Start today's practice"))}</button>` : ""}
+            ${next ? `<button type="button" id="recall-continue-practice" class="btn primary">${escapeHtml(next.label)}</button>` : ""}
             <button type="button" id="recall-done" class="btn${state.opener && !state.onlyCustom ? "" : " primary"}">${escapeHtml(uiT("done", "Done"))}</button>
           </div>`;
         const cont = $("recall-continue-practice");
-        if (cont) cont.onclick = () => { closeRecall(false); continueAfterRecall(); };
+        if (cont) cont.onclick = () => { closeRecall(false); next.run(); };
         $("recall-done").onclick = () => closeRecall(true);
       }
 
@@ -6035,7 +6038,7 @@
           }
         };
         const metaLine = state.opener
-          ? `<div class="lesson-note" id="recall-session-meta">${escapeHtml(uiT("recall_opener_meta", "About 3 min · 5 items max"))}${state.totalDue > state.items.length ? ` · ${state.totalDue} ${escapeHtml(uiT("due", "due"))}` : ""}</div>`
+          ? `<div class="lesson-note" id="recall-session-meta">${escapeHtml(uiT("recall_opener_meta", "About 3 min · 5 items max"))}</div>`
           : "";
         if (item.kind === "content_recall") {
           body.innerHTML = `${metaLine}<div class="lesson-note">${escapeHtml(item.source_type || "content")} · ${escapeHtml(item.source_ref || "")}</div>
@@ -6200,13 +6203,13 @@
         } else if (opts.opener) {
           // A practice group is itself a capped review set. Never append a
           // full set (including chat follow-ups) to a short recall session.
+          const first = items.find(item => item.kind !== "chat_focus");
+          if (first?.kind === "practice_review") {
+            return startPractice(first.skill_id, "delayed_review", false);
+          }
           visible = items.filter(item => !["practice_review", "chat_focus"].includes(item.kind))
             .slice(0, RECALL_OPENER_MAX_ITEMS);
-          if (!visible.length) {
-            const group = items.find(item => item.kind === "practice_review");
-            if (group) startPractice(group.skill_id, "delayed_review", false);
-            return;
-          }
+          if (!visible.length) return;
           remainingDue = totalDue - visible.length;
         }
         recallState = {
@@ -6400,15 +6403,6 @@
         }
       }
 
-      function continueAfterRecall() {
-        const h = pState.home;
-        if (!h) return goHome();
-        if (h.active_runner) return continuePractice();
-        if (h.all_skills_done) return goHome();
-        const skill = (h.skills || []).find((s) => s.id === h.current_skill_id) || h.skills?.[0];
-        if (!skill) return goHome();
-        return startPractice(skill.id, needsReps(skill) ? "targeted" : "standard", false);
-      }
       $("btn-practice-more-reps").addEventListener("click", () => startPractice(pState.home?.current_skill_id, "more_reps"));
       $("btn-practice-delayed").addEventListener("click", () => openRecallQueue());
       $("btn-practice-testout").addEventListener("click", () => startPractice(pState.home?.current_skill_id, "test_out", true));
@@ -6823,7 +6817,7 @@
           tab_map: "Carte du programme (A1–C2)",
           tab_gaps: "Lacunes de contenu / file",
           speak_eyebrow: "Production orale — Parler à voix haute",
-          plan_details: "Plan et progrès",
+          plan_details: "Carte et progrès",
           back_to_task: "Retour à ma prochaine étape",
           resume_practice: "Reprendre la série",
           path_sequence_eyebrow: "Parcours d'apprentissage",
@@ -6937,7 +6931,6 @@
           recall_nothing: "Rien à réviser.",
           recall_remaining_note: "Le reste reste dans la file pour plus tard.",
           recall_done_note: "Enregistré pour la prochaine révision espacée.",
-          start_today_practice: "Commencer l'exercice du jour",
           done: "Terminé",
           close: "Fermer",
           recall_from_memory: "Rappeler de mémoire",

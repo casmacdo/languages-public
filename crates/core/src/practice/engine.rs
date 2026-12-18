@@ -537,7 +537,7 @@ pub fn build_practice_set_with_history(
         }
         PracticeMode::DelayedReview => {
             // A focused recall queue entry should review the items that are
-            // actually due for this skill, earliest first. Keep the old
+            // actually due for this skill, in stream order. Keep the old
             // category mix only as a fallback when no due memory is available.
             let mut due: Vec<&PracticeMemoryRecord> = due_memory_cards
                 .iter()
@@ -547,12 +547,7 @@ pub fn build_practice_set_with_history(
                         && skill.exercises.iter().any(|ex| ex.id == m.exercise_id)
                 })
                 .collect();
-            due.sort_by(|a, b| {
-                a.next_review_at
-                    .cmp(&b.next_review_at)
-                    .then_with(|| b.lapses.cmp(&a.lapses))
-                    .then_with(|| a.exercise_id.cmp(&b.exercise_id))
-            });
+            super::path::rank_due_cards(&mut due, now, skill_id);
             for mem in due {
                 if chosen.len() >= DELAYED_REVIEW_SET_SIZE {
                     break;
@@ -688,7 +683,7 @@ pub fn build_practice_set_with_history(
                         .is_some_and(|lr| (now - lr).num_hours() >= 12)
             })
             .collect();
-        due_candidates.sort_by_key(|m| (m.skill_id != skill_id, m.next_review_at));
+        super::path::rank_due_cards(&mut due_candidates, now, skill_id);
         due_candidates
             .retain(|m| super::curriculum::find_exercise(curriculum, &m.exercise_id).is_some());
         due_candidates.truncate(MAX_DUE_REVIEWS_PER_SET);

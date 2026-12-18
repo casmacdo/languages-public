@@ -1,7 +1,9 @@
 use crate::curriculum_graph::embedded_lexeme_skill_links;
 use crate::models::{CefrBand, TaskSequence};
+use crate::practice::engine::PracticeMemoryRecord;
 use crate::practice::grader::strip_accents;
 use crate::practice::PracticeCurriculum;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -622,16 +624,65 @@ pub struct RecallQueueItem {
     pub source_id: Option<String>,
 }
 
-/// Deduplicates by id and orders due recall items by due time then kind priority.
-pub fn order_recall_queue(items: Vec<RecallQueueItem>) -> Vec<RecallQueueItem> {
+/// Rank only already-due work. Bonuses are hours of head start, never changes
+/// to the schedule. Even a repeatedly missed card cannot jump a day of backlog.
+fn review_key(
+    now: DateTime<Utc>,
+    due: DateTime<Utc>,
+    current: bool,
+    memory: Option<&PracticeMemoryRecord>,
+) -> i64 {
+    let mut bonus = if current { 4 * 3600 } else { 0 };
+    if let Some(m) = memory {
+        bonus += i64::from(m.lapses.min(3)) * 3 * 3600;
+        if m.stability.is_finite() && m.stability > 0.0 {
+            let overdue = (now - due).num_seconds().max(0) as f64;
+            bonus += ((overdue / (m.stability * 86400.0)).min(1.0) * 28800.0) as i64;
+        }
+    }
+    due.timestamp() - bonus
+}
+
+pub fn rank_due_cards(cards: &mut [&PracticeMemoryRecord], now: DateTime<Utc>, skill: &str) {
+    cards.sort_by_key(|m| {
+        (
+            review_key(
+                now,
+                m.next_review_at.unwrap_or(now),
+                m.skill_id == skill,
+                Some(m),
+            ),
+            m.next_review_at,
+            m.exercise_id.as_str(),
+        )
+    });
+}
+
+pub fn order_recall_queue(
+    items: Vec<RecallQueueItem>,
+    memory: &[PracticeMemoryRecord],
+    now: DateTime<Utc>,
+    current: &str,
+) -> Vec<RecallQueueItem> {
+    let by_exercise: HashMap<_, _> = memory.iter().map(|m| (m.exercise_id.as_str(), m)).collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut unique: Vec<RecallQueueItem> = Vec::new();
     let mut sorted = items;
-    sorted.sort_by(|a, b| {
-        a.due_at
-            .cmp(&b.due_at)
-            .then_with(|| a.kind.priority().cmp(&b.kind.priority()))
-            .then_with(|| a.id.cmp(&b.id))
+    sorted.sort_by_cached_key(|item| {
+        let due = item.due_at.parse::<DateTime<Utc>>().unwrap_or(now);
+        let card = match item.kind {
+            RecallKind::SavedPhrase | RecallKind::ChatFocus => None,
+            _ => item
+                .id
+                .split_once(':')
+                .and_then(|(_, id)| by_exercise.get(id).copied()),
+        };
+        (
+            review_key(now, due, item.skill_id.as_deref() == Some(current), card),
+            due,
+            item.kind.priority(),
+            item.id.clone(),
+        )
     });
     for item in sorted {
         if seen.insert(item.id.clone()) {
