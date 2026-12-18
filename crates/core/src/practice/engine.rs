@@ -123,6 +123,8 @@ pub struct PracticeMemoryRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetSlot {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_out: bool,
     #[serde(default)]
     pub chat_review: bool,
     pub slot_id: usize,
@@ -171,6 +173,8 @@ pub struct SetSlot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivePracticeSet {
     pub set_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_id: Option<String>,
     pub skill_id: String,
     pub mode: PracticeMode,
     pub intro_dismissed: bool,
@@ -195,6 +199,8 @@ pub struct ActivePracticeSet {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FsrsUpdatePlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_retention: Option<f64>,
     pub exercise_id: String,
     pub skill_id: String,
     pub grade: FsrsGrade,
@@ -320,6 +326,7 @@ pub(super) fn make_slot(
 ) -> SetSlot {
     let tt = ex.effective_task_type();
     SetSlot {
+        held_out: false,
         chat_review: false,
         slot_id,
         exercise_id: ex.id.clone(),
@@ -427,6 +434,7 @@ pub fn build_practice_set_with_history(
         sets_completed,
         set_id,
         &HashMap::new(),
+        false,
         now,
     )
 }
@@ -443,6 +451,7 @@ pub fn build_practice_set_ranked(
     sets_completed: u32,
     set_id: impl Into<String>,
     recall_evidence: &HashMap<String, i64>,
+    probe_due: bool,
     now: DateTime<Utc>,
 ) -> Option<ActivePracticeSet> {
     let skill = curriculum.skills.iter().find(|s| s.id == skill_id)?;
@@ -539,6 +548,39 @@ pub fn build_practice_set_ranked(
         sets_completed as usize * 3,
     );
     ind_prio.sort_by_key(|ex| ex.effective_feature_tag() == "dictation");
+    // Keep one spare curriculum sentence for a later cold start. Never shrink
+    // a small set or displace due reviews, test-out or targeted repairs.
+    let mut probe = None;
+    if eligible_independent_count > 3
+        && matches!(mode, PracticeMode::Standard | PracticeMode::MoreReps)
+    {
+        if let Some(spare) = independent.iter().rev().copied().find(|ex| {
+            ex.effective_task_type() == TaskType::IndependentSentence
+                && ex.prompt_audio.is_none()
+                && !ex.source_note.trim().is_empty()
+                && ex.accepted.first().is_some_and(|a| !a.trim().is_empty())
+                && !prior_ids.contains(ex.id.as_str())
+                && !prior_variants.contains(ex.effective_variant_id())
+                && !due_memory_cards.iter().any(|m| m.exercise_id == ex.id)
+                && !skill.exercises.iter().any(|other| {
+                    other.id != ex.id
+                        && (other.effective_variant_id() == ex.effective_variant_id()
+                            || other.prompt == ex.prompt
+                            || other.accepted.iter().any(|a| ex.accepted.contains(a)))
+                })
+        }) {
+            let ready = probe_due
+                && !prior_ids.is_empty()
+                && (sets_completed > 0 || familiar_entry || mode == PracticeMode::MoreReps);
+            if ready {
+                ind_prio.sort_by_key(|ex| ex.id != spare.id);
+                probe = Some(spare.id.as_str());
+            } else if all_matching_cal.len() > DEFAULT_SET_SIZE {
+                // Extra reps may otherwise consume all four sentence slots.
+                ind_prio.retain(|ex| ex.id != spare.id);
+            }
+        }
+    }
     let guided_prio = prioritize_unseen(
         &guided,
         &prior_ids,
@@ -688,11 +730,18 @@ pub fn build_practice_set_ranked(
         }
     }
 
+    if let Some(index) = chosen.iter().position(|ex| Some(ex.id.as_str()) == probe) {
+        chosen[..=index].rotate_right(1);
+    }
     let is_delayed = mode == PracticeMode::DelayedReview;
     let mut slots: Vec<SetSlot> = chosen
         .into_iter()
         .enumerate()
-        .map(|(i, ex)| make_slot(i + 1, ex, false, false, false, None, is_delayed))
+        .map(|(i, ex)| {
+            let mut slot = make_slot(i + 1, ex, false, false, false, None, is_delayed);
+            slot.held_out = Some(ex.id.as_str()) == probe;
+            slot
+        })
         .collect();
 
     // Keep spaced recall separate from the advancement score, including on reinforcement days.
@@ -736,6 +785,7 @@ pub fn build_practice_set_ranked(
 
     Some(ActivePracticeSet {
         set_id,
+        presentation_id: None,
         skill_id: skill.id.clone(),
         mode,
         intro_dismissed: familiar_entry
@@ -1077,6 +1127,16 @@ pub fn record_slot_submission_with_context(
                 now,
             );
             fsrs_update = Some(FsrsUpdatePlan {
+                // Reuse the transition's exact weights and pre-grade state.
+                predicted_retention: existing_memory
+                    .filter(|m| {
+                        m.reps > 0
+                            && m.state != CardState::New
+                            && m.stability.is_finite()
+                            && m.stability > 0.0
+                            && elapsed_days > 0.0
+                    })
+                    .map(|_| tr.retrievability_before),
                 exercise_id: exercise.id.clone(),
                 skill_id: slot_skill_id.clone(),
                 grade,

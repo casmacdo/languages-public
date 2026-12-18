@@ -655,7 +655,7 @@ fn review_key(
             bonus += ((overdue / (m.stability * 86400.0)).min(1.0) * 28800.0) as i64;
         }
     }
-    due.timestamp() - bonus
+    due.timestamp() - bonus.clamp(0, 86_399)
 }
 
 pub fn rank_due_cards(

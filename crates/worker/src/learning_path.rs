@@ -419,6 +419,53 @@ fn masked_recall(item: &db::ContentRecallItemRow) -> Value {
     })
 }
 
+#[derive(Deserialize)]
+struct ContentRecallPresentBody {
+    exercise_id: String,
+}
+
+pub async fn handle_content_recall_present(
+    mut req: Request,
+    ctx: RouteContext<()>,
+) -> Result<Response> {
+    if oauth::authenticate_player(&req, &ctx.env).await?.is_none() {
+        return unauthorized();
+    }
+    let body = req.text().await?;
+    let payload: ContentRecallPresentBody = match serde_json::from_str(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return Response::error(format!("Invalid recall presentation payload: {error}"), 400)
+        }
+    };
+    let exercise_id = payload.exercise_id.trim();
+    if exercise_id.is_empty() {
+        return Response::error("Invalid exercise_id", 400);
+    }
+    let db = ctx.env.d1("DB")?;
+    let Some(item) = db::get_content_recall_item(&db, exercise_id).await? else {
+        return Response::error("Recall item not found", 404);
+    };
+    let now = Utc::now();
+    let encounter_id = oauth::random_base64url(24)?;
+    db::insert_passage_encounter(
+        &db,
+        &encounter_id,
+        "content_recall",
+        &item.source_type,
+        &item.source_id,
+        Some(item.exercise_id.as_str()),
+        &item.skill_id,
+        now,
+    )
+    .await?;
+    Response::from_json(&json!({
+        "recall": masked_recall(&item),
+        "encounter_id": encounter_id,
+        "presented_at": now.to_rfc3339(),
+    }))
+}
+
 fn reading_tags(title: &str, body: &str, profile_topics: &[String]) -> ContentTags {
     annotate_content_with_graph(title, body, profile_topics)
 }
@@ -530,13 +577,89 @@ async fn ensure_content_recall(
         last_review_at: None,
         memory_state: None,
     };
-    let _ = db::upsert_content_recall_item(db, &item).await?;
+    let inserted = db::upsert_content_recall_item(db, &item).await?;
+    if inserted {
+        let encoding_id = oauth::random_base64url(24)?;
+        db::insert_passage_encounter(
+            db,
+            &encoding_id,
+            "content_encoding",
+            &item.source_type,
+            &item.source_id,
+            Some(item.exercise_id.as_str()),
+            &item.skill_id,
+            now,
+        )
+        .await?;
+    }
     if db::get_practice_memory(db, exercise_id).await?.is_none() {
         let transition = schedule_initial_content_recall(now, profile.desired_retention, weights);
         db::upsert_practice_memory_transition(db, exercise_id, skill_id, &transition).await?;
     }
     let saved = db::get_content_recall_item(db, exercise_id).await?;
     Ok(saved.as_ref().map(masked_recall))
+}
+
+const DEFAULT_PODCAST_SKILL: &str = "podcast_active_listening";
+
+async fn allowed_podcast_skills(
+    db: &D1Database,
+    clip_id: &str,
+    title: &str,
+    transcript: &str,
+) -> Result<Vec<String>> {
+    if let Some(item) = db::get_content_recall_item_for_source(db, "podcast_clip", clip_id).await? {
+        return Ok(vec![item.skill_id]);
+    }
+    if let Some(annotation) = db::get_content_annotation(db, "podcast_clip", clip_id).await? {
+        return Ok(serde_json::from_str(&annotation.skill_ids_json).unwrap_or_default());
+    }
+    let profile = db::get_profile(db)
+        .await?
+        .unwrap_or_else(|| db::default_profile(Utc::now()));
+    let tags = annotate_content_with_graph(title, transcript, &profile.topics);
+    db::upsert_content_annotation(
+        db,
+        &db::ContentAnnotationRow {
+            content_type: "podcast_clip".to_string(),
+            content_id: clip_id.to_string(),
+            topic_tags_json: json!(tags.topic_tags).to_string(),
+            skill_ids_json: json!(tags.skill_ids).to_string(),
+            objective_ids_json: json!(tags.objective_ids).to_string(),
+            lexeme_tags_json: json!(tags.lexeme_tags).to_string(),
+            updated_at: Utc::now().to_rfc3339(),
+        },
+    )
+    .await?;
+    Ok(tags.skill_ids)
+}
+
+pub(crate) async fn resolve_podcast_skill(
+    db: &D1Database,
+    clip_id: &str,
+    title: &str,
+    transcript: &str,
+    requested: Option<&str>,
+) -> Result<Option<String>> {
+    let mut allowed = Vec::new();
+    for skill in allowed_podcast_skills(db, clip_id, title, transcript).await? {
+        if (skill == DEFAULT_PODCAST_SKILL
+            || crate::practice::curriculum_has_skill(db, &skill).await?)
+            && !allowed.contains(&skill)
+        {
+            allowed.push(skill);
+        }
+    }
+    if allowed.is_empty() {
+        allowed.push(DEFAULT_PODCAST_SKILL.to_string());
+    }
+    match requested {
+        Some(skill) if allowed.iter().any(|candidate| candidate == skill) => {
+            Ok(Some(skill.to_string()))
+        }
+        Some(_) => Ok(None),
+        None => Ok(allowed.first().cloned()),
+    }
 }
 
 pub(crate) async fn mark_clip_reviewed_and_schedule(
@@ -551,11 +674,13 @@ pub(crate) async fn mark_clip_reviewed_and_schedule(
         .map(|s| s.title.clone())
         .unwrap_or_else(|| "Québec podcast".to_string());
     let source_ref = format!("{source_title} — {}", clip.id);
-    let skill_id = path_skill
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("podcast_active_listening");
+    let Some(skill_id) =
+        resolve_podcast_skill(db, &clip.id, &source_title, &clip.transcript, path_skill).await?
+    else {
+        return Err(worker::Error::RustError("Invalid path_skill".into()));
+    };
     let (profile, weights) = load_profile_weights(db, now).await;
-    let preferred = preferred_lexemes_for_skill(db, skill_id).await;
+    let preferred = preferred_lexemes_for_skill(db, &skill_id).await;
     let Some(drill) =
         build_podcast_listening_drill_with_targets(&clip.id, &clip.transcript, &preferred)
     else {
@@ -564,7 +689,7 @@ pub(crate) async fn mark_clip_reviewed_and_schedule(
     let progress = db::ContentProgressRow {
         content_type: "podcast_clip".to_string(),
         content_id: clip.id.clone(),
-        skill_id: path_skill.map(str::to_string),
+        skill_id: Some(skill_id.clone()),
         episode: None,
         status: "reviewed".to_string(),
         source_ref: Some(source_ref.clone()),
@@ -585,7 +710,7 @@ pub(crate) async fn mark_clip_reviewed_and_schedule(
         &profile,
         &weights,
         &exercise_id,
-        skill_id,
+        &skill_id,
         "podcast_clip",
         &clip.id,
         &source_title,
@@ -1566,6 +1691,117 @@ fn is_sofad_episode_band(band: tutor_core::models::CefrBand) -> bool {
 // --- Reading/clip content progress & recall endpoints ---
 
 #[derive(Deserialize)]
+pub struct ContentSourceReadBody {
+    pub content_type: String,
+    pub content_id: String,
+}
+
+struct SourceReadMetadata {
+    source_type: String,
+    source_id: String,
+    exercise_id: Option<String>,
+    skill_id: String,
+}
+
+async fn source_read_metadata(
+    db: &D1Database,
+    content_type: &str,
+    content_id: &str,
+) -> Result<Option<SourceReadMetadata>> {
+    let (source_type, source_id, default_skill) = match content_type {
+        "reading" => {
+            let mut reading = db::get_private_lesson_reading(db, content_id).await?;
+            if reading.is_none() {
+                if let Some(base_id) = content_id.split(':').next() {
+                    if base_id != content_id {
+                        reading = db::get_private_lesson_reading(db, base_id).await?;
+                    }
+                }
+            }
+            let Some(reading) = reading else {
+                return Ok(None);
+            };
+            ("reading", reading.id, "content_reading")
+        }
+        "podcast_clip" => {
+            let Some(clip) = db::get_clip_by_id(db, content_id).await? else {
+                return Ok(None);
+            };
+            ("podcast_clip", clip.id, "podcast_active_listening")
+        }
+        _ => return Ok(None),
+    };
+    let item = db::get_content_recall_item_for_source(db, source_type, &source_id).await?;
+    Ok(Some(SourceReadMetadata {
+        source_type: source_type.to_string(),
+        source_id,
+        exercise_id: item.as_ref().map(|item| item.exercise_id.clone()),
+        skill_id: item
+            .as_ref()
+            .map(|item| item.skill_id.clone())
+            .unwrap_or_else(|| default_skill.to_string()),
+    }))
+}
+
+async fn record_source_read(
+    db: &D1Database,
+    content_type: &str,
+    content_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<(String, String)>> {
+    let Some(metadata) = source_read_metadata(db, content_type, content_id).await? else {
+        return Ok(None);
+    };
+    let encounter_id = oauth::random_base64url(24)?;
+    let occurred_at = now.to_rfc3339();
+    db::insert_passage_encounter(
+        db,
+        &encounter_id,
+        "source_read",
+        &metadata.source_type,
+        &metadata.source_id,
+        metadata.exercise_id.as_deref(),
+        &metadata.skill_id,
+        now,
+    )
+    .await?;
+    Ok(Some((encounter_id, occurred_at)))
+}
+
+pub async fn handle_content_source_read(
+    mut req: Request,
+    ctx: RouteContext<()>,
+) -> Result<Response> {
+    if oauth::authenticate_player(&req, &ctx.env).await?.is_none() {
+        return unauthorized();
+    }
+    let body = req.text().await?;
+    let payload: ContentSourceReadBody = match serde_json::from_str(&body) {
+        Ok(payload) => payload,
+        Err(error) => return Response::error(format!("Invalid source-read payload: {error}"), 400),
+    };
+    let content_type = payload.content_type.trim();
+    let content_id = payload.content_id.trim();
+    if !matches!(content_type, "reading" | "podcast_clip")
+        || content_id.is_empty()
+        || content_id.len() > 180
+    {
+        return Response::error("Invalid source-read payload", 400);
+    }
+    let db = ctx.env.d1("DB")?;
+    let Some((encounter_id, occurred_at)) =
+        record_source_read(&db, content_type, content_id, Utc::now()).await?
+    else {
+        return Response::error("Content source not found", 404);
+    };
+    Response::from_json(&json!({
+        "ok": true,
+        "encounter_id": encounter_id,
+        "occurred_at": occurred_at,
+    }))
+}
+
+#[derive(Deserialize)]
 pub struct ContentProgressBody {
     pub content_type: String,
     pub content_id: String,
@@ -1599,6 +1835,13 @@ pub async fn handle_content_progress(mut req: Request, ctx: RouteContext<()>) ->
     }
     let db = ctx.env.d1("DB")?;
     let now = Utc::now();
+    if !matches!(payload.content_type.as_str(), "reading" | "podcast_clip") {
+        if let Some(skill_id) = payload.skill_id.as_deref() {
+            if !crate::practice::curriculum_has_skill(&db, skill_id).await? {
+                return Response::error("Invalid skill_id", 400);
+            }
+        }
+    }
     let (profile, weights) = load_profile_weights(&db, now).await;
     let mut skill_id = payload.skill_id.clone();
     let mut episode = payload.episode;
@@ -1616,9 +1859,22 @@ pub async fn handle_content_progress(mut req: Request, ctx: RouteContext<()>) ->
             let Some(reading) = reading else {
                 return Response::error("Reading not found", 404);
             };
-            if skill_id.is_none() {
-                skill_id = Some(reading_skill_id(&reading));
+            let derived_skill = reading_skill_id(&reading);
+            if payload
+                .skill_id
+                .as_deref()
+                .is_some_and(|id| id != derived_skill)
+            {
+                return Response::error("Skill does not match reading objective", 400);
             }
+            if let Some(item) =
+                db::get_content_recall_item_for_source(&db, "reading", &reading.id).await?
+            {
+                if item.skill_id != derived_skill {
+                    return Response::error("Skill attribution conflict", 409);
+                }
+            }
+            skill_id = Some(derived_skill);
             if episode.is_none() {
                 episode = Some(reading.episode);
             }
@@ -1699,12 +1955,27 @@ pub async fn handle_content_progress(mut req: Request, ctx: RouteContext<()>) ->
             )
             .await;
             if matches!(status, "reviewed" | "completed") {
-                recall =
-                    mark_clip_reviewed_and_schedule(&db, &clip, skill_id.as_deref(), now).await?;
+                let Some(attribution_skill) = resolve_podcast_skill(
+                    &db,
+                    &clip.id,
+                    &source_title,
+                    &clip.transcript,
+                    skill_id.as_deref(),
+                )
+                .await?
+                else {
+                    return Response::error("Skill does not match podcast objective", 400);
+                };
+                skill_id = Some(attribution_skill.clone());
+                recall = mark_clip_reviewed_and_schedule(
+                    &db,
+                    &clip,
+                    Some(attribution_skill.as_str()),
+                    now,
+                )
+                .await?;
                 if recall.is_none() {
-                    let target_skill = skill_id
-                        .clone()
-                        .unwrap_or_else(|| "podcast_active_listening".to_string());
+                    let target_skill = attribution_skill;
                     let preferred = preferred_lexemes_for_skill(&db, &target_skill).await;
                     if let Some(drill) = build_podcast_listening_drill_with_targets(
                         &clip.id,
@@ -1776,6 +2047,7 @@ pub struct ContentRecallCheckBody {
     pub response_text: String,
     #[serde(default)]
     pub used_hint: bool,
+    pub encounter_id: Option<String>,
 }
 
 pub async fn handle_content_recall_check(
@@ -1797,6 +2069,19 @@ pub async fn handle_content_recall_check(
     let Some(item) = db::get_content_recall_item(&db, payload.exercise_id.trim()).await? else {
         return Response::error("Recall item not found", 404);
     };
+    if let Some(encounter_id) = payload.encounter_id.as_deref() {
+        let encounter = db::get_passage_encounter(&db, encounter_id).await?;
+        let valid = encounter.as_ref().is_some_and(|encounter| {
+            encounter.kind == "content_recall"
+                && encounter.source_type == item.source_type
+                && encounter.source_id == item.source_id
+                && encounter.exercise_id.as_deref() == Some(item.exercise_id.as_str())
+                && encounter.skill_id == item.skill_id
+        });
+        if !valid {
+            return Response::error("Invalid encounter_id for content recall", 409);
+        }
+    }
     let drill = PodcastListeningDrill {
         clip_id: item.exercise_id.clone(),
         before: item.before_text.clone(),
@@ -1847,6 +2132,7 @@ pub async fn handle_content_recall_check(
         rating.as_u8(),
         delayed_first,
         now,
+        payload.encounter_id.as_deref(),
     )
     .await?;
     db::upsert_practice_memory_transition(&db, &item.exercise_id, &item.skill_id, &transition)

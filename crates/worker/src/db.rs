@@ -2454,6 +2454,14 @@ struct PracticeActiveSetRow {
     state_json: String,
     #[allow(dead_code)]
     updated_at: String,
+    #[allow(dead_code)]
+    presented_at: Option<String>,
+    presentation_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PresentationIdRow {
+    presentation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2603,12 +2611,26 @@ pub fn prepare_focus_attempt(
 pub async fn get_practice_active_set(
     db: &D1Database,
 ) -> Result<Option<tutor_core::practice::engine::ActivePracticeSet>> {
-    Ok(practice_snapshot(db).await?.map(|(set, _)| set))
+    Ok(practice_snapshot(db).await?.map(|(set, _, _)| set))
+}
+
+pub async fn get_practice_presentation_id(db: &D1Database) -> Result<Option<String>> {
+    Ok(db
+        .prepare("SELECT presentation_id FROM practice_active_set WHERE id=1")
+        .first::<PresentationIdRow>(None)
+        .await?
+        .and_then(|row| row.presentation_id))
 }
 
 pub async fn practice_snapshot(
     db: &D1Database,
-) -> Result<Option<(tutor_core::practice::engine::ActivePracticeSet, String)>> {
+) -> Result<
+    Option<(
+        tutor_core::practice::engine::ActivePracticeSet,
+        String,
+        Option<String>,
+    )>,
+> {
     let row: Option<PracticeActiveSetRow> = db
         .prepare("SELECT * FROM practice_active_set WHERE id = 1")
         .first(None)
@@ -2619,25 +2641,80 @@ pub async fn practice_snapshot(
     let mut set: tutor_core::practice::engine::ActivePracticeSet =
         serde_json::from_str(&r.state_json).map_err(|e| Error::RustError(e.to_string()))?;
     tutor_core::practice::engine::normalize_saved_dictation(&mut set);
-    Ok(Some((set, r.state_json)))
+    Ok(Some((set, r.state_json, r.presentation_id)))
+}
+
+pub fn prepare_practice_exposure_event(
+    db: &D1Database,
+    set: &tutor_core::practice::engine::ActivePracticeSet,
+    presentation_id: Option<&str>,
+    kind: &str,
+    event_id: &str,
+    now: DateTime<Utc>,
+    snapshot: Option<&str>,
+) -> Result<D1PreparedStatement> {
+    let slot = set
+        .slots
+        .get(set.current_idx)
+        .ok_or_else(|| Error::RustError("Practice set has no current slot".into()))?;
+    db.prepare(
+        "INSERT INTO practice_exposures \
+         (id,presentation_id,kind,set_id,slot_id,slot_index,exercise_id,skill_id,occurred_at) \
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 \
+         WHERE ?10 IS NULL OR EXISTS (SELECT 1 FROM practice_active_set WHERE id=1 AND state_json=?10)",
+    )
+    .bind(&[
+        js_str(event_id),
+        js_opt_str(presentation_id),
+        js_str(kind),
+        js_str(&set.set_id),
+        js_i64(slot.slot_id as i64),
+        js_i64(set.current_idx as i64),
+        js_str(&slot.exercise_id),
+        js_str(&slot.skill_id),
+        js_str(&now.to_rfc3339()),
+        js_opt_str(snapshot),
+    ])
 }
 
 /// Every statement in this D1 transaction checks the same original snapshot.
 /// Update (or remove) it last so a racing retry cannot write any evidence.
-pub async fn commit_practice_step(
+async fn commit_practice_step_inner(
     db: &D1Database,
     snapshot: &str,
     set: &tutor_core::practice::engine::ActivePracticeSet,
     now: DateTime<Utc>,
     mut writes: Vec<D1PreparedStatement>,
+    new_presentation: Option<&str>,
 ) -> Result<bool> {
+    if let Some(id) = new_presentation.filter(|_| !set.finished) {
+        writes.push(prepare_practice_exposure_event(
+            db,
+            set,
+            None,
+            "presentation",
+            id,
+            now,
+            Some(snapshot),
+        )?);
+    }
     writes.push(if set.finished {
         db.prepare("DELETE FROM practice_active_set WHERE id=1 AND state_json=?1")
             .bind(&[js_str(snapshot)])?
     } else {
         let json = serde_json::to_string(set).map_err(|e| Error::RustError(e.to_string()))?;
-        db.prepare("UPDATE practice_active_set SET state_json=?1, updated_at=?2 WHERE id=1 AND state_json=?3")
-            .bind(&[js_str(&json), js_str(&now.to_rfc3339()), js_str(snapshot)])?
+        db.prepare(
+            "UPDATE practice_active_set SET state_json=?1,updated_at=?2, \
+             presented_at=CASE WHEN ?4 IS NOT NULL THEN ?2 ELSE presented_at END, \
+             presentation_id=coalesce(?4,presentation_id) \
+             WHERE id=1 AND state_json=?3",
+        )
+        .bind(&[
+            js_str(&json),
+            js_str(&now.to_rfc3339()),
+            js_str(snapshot),
+            js_opt_str(new_presentation),
+        ])?
     });
     let results = db.batch(writes).await?;
     let last = results
@@ -2646,24 +2723,61 @@ pub async fn commit_practice_step(
     Ok(last.meta()?.and_then(|m| m.changes) == Some(1))
 }
 
+pub async fn commit_practice_step(
+    db: &D1Database,
+    snapshot: &str,
+    set: &tutor_core::practice::engine::ActivePracticeSet,
+    now: DateTime<Utc>,
+    writes: Vec<D1PreparedStatement>,
+) -> Result<bool> {
+    commit_practice_step_inner(db, snapshot, set, now, writes, None).await
+}
+
+pub async fn commit_practice_presentation(
+    db: &D1Database,
+    snapshot: &str,
+    set: &tutor_core::practice::engine::ActivePracticeSet,
+    now: DateTime<Utc>,
+    writes: Vec<D1PreparedStatement>,
+    presentation_id: &str,
+) -> Result<bool> {
+    commit_practice_step_inner(db, snapshot, set, now, writes, Some(presentation_id)).await
+}
+
 pub async fn save_practice_active_set(
     db: &D1Database,
     set: &tutor_core::practice::engine::ActivePracticeSet,
+    presentation_id: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<()> {
     let json = serde_json::to_string(set).map_err(|e| Error::RustError(e.to_string()))?;
-    db.prepare(
-        "INSERT OR REPLACE INTO practice_active_set (id, skill_id, mode, state_json, updated_at) \
-         VALUES (1, ?1, ?2, ?3, ?4)",
-    )
-    .bind(&[
-        js_str(&set.skill_id),
-        js_str(set.mode.as_str()),
-        js_str(&json),
-        js_str(&now.to_rfc3339()),
-    ])?
-    .run()
-    .await?;
+    let mut writes = Vec::new();
+    if let Some(id) = presentation_id {
+        writes.push(prepare_practice_exposure_event(
+            db,
+            set,
+            None,
+            "presentation",
+            id,
+            now,
+            None,
+        )?);
+    }
+    writes.push(
+        db.prepare(
+            "INSERT OR REPLACE INTO practice_active_set \
+             (id,skill_id,mode,state_json,updated_at,presented_at,presentation_id) \
+             VALUES (1,?1,?2,?3,?4,CASE WHEN ?5 IS NOT NULL THEN ?4 ELSE NULL END,?5)",
+        )
+        .bind(&[
+            js_str(&set.skill_id),
+            js_str(set.mode.as_str()),
+            js_str(&json),
+            js_str(&now.to_rfc3339()),
+            js_opt_str(presentation_id),
+        ])?,
+    );
+    db.batch(writes).await?;
     Ok(())
 }
 
@@ -2683,13 +2797,35 @@ pub fn prepare_learning_observation(
     let number = |key: &str| clean.get(key).and_then(serde_json::Value::as_i64);
     db.prepare(
         "INSERT INTO learning_observations \
-         (id,created_at,revision,kind,skill_id,exercise_id,active_ms,hint_ms,feedback_ms,revisions,replays,choice,detail) \
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
-         ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, kind=excluded.kind, \
-         skill_id=excluded.skill_id, exercise_id=excluded.exercise_id, active_ms=excluded.active_ms, \
+         (id,created_at,revision,kind,skill_id,exercise_id,active_ms,hint_ms,feedback_ms,revisions,replays,choice,detail,updated_at) \
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?2 \
+         WHERE (?4='decision' OR EXISTS (SELECT 1 FROM practice_exposures p \
+                   WHERE p.id=?1 AND p.kind='presentation' AND p.skill_id=?5 AND p.exercise_id=?6)) \
+           AND (?4='decision' OR json_extract(?13,'$.status') NOT IN ('checked','completed') \
+                OR EXISTS (SELECT 1 FROM practice_attempts a WHERE a.presentation_id=?1)) \
+         ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, active_ms=excluded.active_ms, \
          hint_ms=excluded.hint_ms, feedback_ms=excluded.feedback_ms, revisions=excluded.revisions, \
-         replays=excluded.replays, choice=excluded.choice, detail=excluded.detail \
-         WHERE excluded.revision > learning_observations.revision",
+         replays=excluded.replays, detail=excluded.detail,updated_at=excluded.updated_at \
+         WHERE excluded.revision > revision AND excluded.kind=kind \
+           AND excluded.skill_id IS skill_id AND excluded.exercise_id IS exercise_id AND excluded.choice IS choice \
+           AND excluded.active_ms>=active_ms AND excluded.feedback_ms>=feedback_ms \
+           AND excluded.revisions>=revisions AND excluded.replays>=replays \
+           AND json_extract(excluded.detail,'$.version','$.surface','$.eligible','$.decision_id') \
+               IS json_extract(detail,'$.version','$.surface','$.eligible','$.decision_id') \
+           AND coalesce(json_extract(excluded.detail,'$.interruptions'),0)>=coalesce(json_extract(detail,'$.interruptions'),0) \
+           AND NOT EXISTS (SELECT 1 FROM json_each(learning_observations.detail) AS old \
+             WHERE old.key IN ('cue_arm','cue_ms','first_input_ms','hint_ms','assistance_ms', \
+                               'help_kind','repair_action','repair_ms','hide_ms','check_edits') \
+               AND json_extract(excluded.detail,'$.' || old.key) IS NOT old.value) \
+           AND (?4='decision' OR json_extract(excluded.detail,'$.status') NOT IN ('checked','completed') \
+                OR EXISTS (SELECT 1 FROM practice_attempts a WHERE a.presentation_id=?1)) \
+           AND CASE json_extract(detail,'$.status') \
+             WHEN 'open' THEN json_extract(excluded.detail,'$.status') IN ('open','abandoned','checked','completed') \
+             WHEN 'checked' THEN json_extract(excluded.detail,'$.status') IN ('checked','completed') \
+             WHEN 'offered' THEN json_extract(excluded.detail,'$.status') IN ('selected','started','completed','abandoned') \
+             WHEN 'selected' THEN json_extract(excluded.detail,'$.status') IN ('started','completed','abandoned') \
+             WHEN 'started' THEN json_extract(excluded.detail,'$.status') IN ('completed','abandoned') \
+             ELSE 0 END",
     )
     .bind(&[
         js_str(text("id").unwrap_or("")),
@@ -2718,13 +2854,7 @@ pub async fn list_recall_evidence(
         recalled: i64,
     }
     let rows: Vec<Row> = db
-        .prepare(
-            "SELECT exercise_id, count(*) AS samples, coalesce(sum(is_correct),0) AS recalled \
-             FROM practice_attempts WHERE is_first_attempt=1 AND assisted=0 \
-             AND is_delayed_first=1 \
-             AND verdict NOT IN ('uncertain_wording','needs_self_check','empty','revealed_skip') \
-             GROUP BY exercise_id HAVING count(*) >= 5",
-        )
+        .prepare("SELECT exercise_id,samples,recalled FROM practice_recall_evidence")
         .all()
         .await?
         .results()?;
@@ -2822,8 +2952,9 @@ pub fn prepare_practice_attempt(
 ) -> Result<D1PreparedStatement> {
     db.prepare(
         "INSERT INTO practice_attempts \
-         (id, set_id, exercise_id, skill_id, response_text, is_first_attempt, used_hint, is_correct, is_fresh_production, is_review, error_category, computed_grade, created_at, request_id, task_type, assisted, assistance_detail_json, verdict, is_delayed_first, initial_draft, feature_tag, expected_bucket, predicted_retention) \
-         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23 \
+         (id, set_id, exercise_id, skill_id, response_text, is_first_attempt, used_hint, is_correct, is_fresh_production, is_review, error_category, computed_grade, created_at, request_id, task_type, assisted, assistance_detail_json, verdict, is_delayed_first, initial_draft, feature_tag, expected_bucket, predicted_retention, presented_at, presentation_id) \
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23, \
+                presented_at,presentation_id \
          FROM practice_active_set WHERE id=1 AND state_json=?24",
     )
     .bind(&[
@@ -2854,40 +2985,106 @@ pub fn prepare_practice_attempt(
     ])
 }
 
+/// Extend exposure without changing the original grade or FSRS transition.
+pub fn prepare_post_check_exposure(
+    db: &D1Database,
+    snapshot: &str,
+    presentation_id: Option<&str>,
+    set_id: &str,
+    exercise_id: &str,
+    now: DateTime<Utc>,
+) -> Result<D1PreparedStatement> {
+    db.prepare(
+        "UPDATE practice_attempts SET last_exposure_at= \
+         CASE WHEN julianday(?1)>julianday(coalesce(last_exposure_at,created_at)) \
+              THEN ?1 ELSE coalesce(last_exposure_at,created_at) END \
+         WHERE ((?2 IS NOT NULL AND presentation_id=?2) \
+                OR (?2 IS NULL AND set_id=?3 AND exercise_id=?4)) \
+           AND EXISTS (SELECT 1 FROM practice_active_set WHERE id=1 AND state_json=?5)",
+    )
+    .bind(&[
+        js_str(&now.to_rfc3339()),
+        js_opt_str(presentation_id),
+        js_str(set_id),
+        js_str(exercise_id),
+        js_str(snapshot),
+    ])
+}
+
+pub async fn post_check_exposure_exists(
+    db: &D1Database,
+    presentation_id: Option<&str>,
+    set_id: &str,
+    exercise_id: &str,
+) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct One {
+        one: i64,
+    }
+    Ok(db
+        .prepare(
+            "SELECT 1 AS one FROM practice_attempts \
+             WHERE ((?1 IS NOT NULL AND presentation_id=?1) \
+                    OR (?1 IS NULL AND set_id=?2 AND exercise_id=?3)) LIMIT 1",
+        )
+        .bind(&[
+            js_opt_str(presentation_id),
+            js_str(set_id),
+            js_str(exercise_id),
+        ])?
+        .first::<One>(None)
+        .await?
+        .map(|row| row.one == 1)
+        .unwrap_or(false))
+}
+
 #[derive(Debug, Deserialize)]
 struct ExerciseIdRow {
     exercise_id: String,
+    latest: Option<i64>,
+    attempted: i64,
 }
 
-pub async fn list_prior_attempted_exercise_ids(
+pub async fn practice_exposure_history(
     db: &D1Database,
     skill_id: &str,
-) -> Result<Vec<String>> {
+    now: DateTime<Utc>,
+) -> Result<(Vec<String>, bool)> {
     let rows: Vec<ExerciseIdRow> = db
         .prepare(
-            "SELECT DISTINCT exercise_id FROM practice_attempts WHERE skill_id = ?1 ORDER BY created_at DESC LIMIT 200",
+            "SELECT exercise_id, max(seen) AS latest, max(attempted) AS attempted FROM ( \
+               SELECT exercise_id, unixepoch(coalesce(last_exposure_at,created_at)) AS seen, 1 AS attempted \
+                 FROM practice_attempts WHERE skill_id=?1 \
+               UNION ALL SELECT exercise_id, NULL, 0 FROM previously_shown WHERE skill_id=?1 \
+               UNION ALL SELECT exercise_id, unixepoch(occurred_at), 0 FROM practice_exposures \
+                 WHERE skill_id=?1 \
+               UNION ALL SELECT exercise_id, unixepoch(coalesce(updated_at,created_at)), 0 FROM learning_observations \
+                 WHERE kind='exercise' AND skill_id=?1 AND exercise_id IS NOT NULL \
+               UNION ALL SELECT exercise_id, NULL, 0 FROM learner_feedback \
+                 WHERE skill_id=?1 AND exercise_id IS NOT NULL AND category IN ('grading','content','audio') \
+             ) GROUP BY exercise_id",
         )
         .bind(&[js_str(skill_id)])?
         .all()
         .await?
         .results()?;
-    Ok(rows.into_iter().map(|r| r.exercise_id).collect())
+    let probe_due = rows.iter().any(|r| r.attempted == 1)
+        && rows
+            .iter()
+            .filter_map(|r| r.latest)
+            .max()
+            .is_some_and(|ts| now.timestamp() - ts >= 86_400);
+    Ok((rows.into_iter().map(|r| r.exercise_id).collect(), probe_due))
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, Deserialize)]
 pub struct DelayedRetentionStats {
+    pub observations: usize,
+    pub recalled: usize,
     pub assessed_skills: usize,
     pub succeeded_unaided_skills: usize,
     pub uncertain_observations: usize,
     pub percentage: Option<u32>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DelayedAttemptRow {
-    skill_id: String,
-    is_correct: i64,
-    assisted: Option<i64>,
-    verdict: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2913,61 +3110,18 @@ pub async fn list_retrieval_days(db: &D1Database) -> Result<Vec<String>> {
 }
 
 pub async fn compute_delayed_retention_stats(db: &D1Database) -> Result<DelayedRetentionStats> {
-    let rows: Vec<DelayedAttemptRow> = db
-        .prepare(
-            "SELECT skill_id, is_correct, assisted, verdict FROM practice_attempts \
-             WHERE is_first_attempt = 1 AND (is_delayed_first = 1 OR is_review = 1) \
-             UNION ALL \
-             SELECT skill_id, is_correct, assisted, verdict FROM content_recall_attempts \
-             WHERE is_first_attempt = 1 AND is_delayed_first = 1 \
-             UNION ALL \
-             SELECT 'podcast_comprehension', CASE WHEN grade >= 3 THEN 1 ELSE 0 END, \
-                    revealed_key_ideas, verdict FROM clip_comprehension_attempts \
-             WHERE is_delayed_first = 1 \
-             ORDER BY 1 LIMIT 500",
-        )
-        .all()
+    let mut stats = db
+        .prepare("SELECT * FROM delayed_skill_evidence")
+        .first::<DelayedRetentionStats>(None)
         .await?
-        .results()?;
-
-    let mut assessed: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut succeeded_unaided: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut uncertain_observations = 0usize;
-
-    for row in rows {
-        let is_uncertain = matches!(
-            row.verdict.as_deref(),
-            Some("uncertain_wording" | "needs_self_check")
+        .unwrap_or_default();
+    if stats.assessed_skills > 0 {
+        stats.percentage = Some(
+            (100.0 * stats.succeeded_unaided_skills as f64 / stats.assessed_skills as f64).round()
+                as u32,
         );
-        if is_uncertain {
-            uncertain_observations += 1;
-            continue;
-        }
-        // Only count rows with explicit assisted = 0/1 in objective delayed recall;
-        // legacy rows with assisted = NULL are never guessed.
-        let Some(assisted_val) = row.assisted else {
-            continue;
-        };
-        assessed.insert(row.skill_id.clone());
-        if row.is_correct == 1 && assisted_val == 0 {
-            succeeded_unaided.insert(row.skill_id);
-        }
     }
-
-    let assessed_skills = assessed.len();
-    let succeeded_unaided_skills = succeeded_unaided.len();
-    let percentage = if assessed_skills == 0 {
-        None
-    } else {
-        Some(((succeeded_unaided_skills as f64 / assessed_skills as f64) * 100.0).round() as u32)
-    };
-
-    Ok(DelayedRetentionStats {
-        assessed_skills,
-        succeeded_unaided_skills,
-        uncertain_observations,
-        percentage,
-    })
+    Ok(stats)
 }
 
 #[derive(Debug, Deserialize)]
@@ -3286,6 +3440,26 @@ pub struct ImmersionClipRow {
     pub feed_name: String,
 }
 
+/// Load one exact clip for a server-owned podcast presentation.
+pub async fn get_drill_clip_by_id(
+    db: &D1Database,
+    clip_id: &str,
+) -> Result<Option<ImmersionClipRow>> {
+    db.prepare(
+        "SELECT c.id,c.source_id,c.start_ms,c.end_ms,c.transcript,c.word_timestamps_json, \
+         c.wpm,c.play_count,c.created_at,s.title AS source_title,s.dialect AS source_dialect, \
+         s.source_url AS source_url,COALESCE(f.name,s.title) AS feed_name, \
+         NULL AS band,NULL AS target_start_ms,NULL AS target_end_ms,NULL AS next_review_at \
+         FROM published_media_clips c \
+         JOIN media_sources s ON s.id=c.source_id \
+         LEFT JOIN podcast_feeds f ON f.id=s.feed_id \
+         WHERE c.id=?1",
+    )
+    .bind(&[js_str(clip_id)])?
+    .first::<ImmersionClipRow>(None)
+    .await
+}
+
 pub async fn list_immersion_clips(
     db: &D1Database,
     kind: &str,
@@ -3442,6 +3616,58 @@ pub async fn get_private_lesson_reading(
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct PassageEncounterRow {
+    pub kind: String,
+    pub source_type: String,
+    pub source_id: String,
+    pub exercise_id: Option<String>,
+    pub skill_id: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_passage_encounter(
+    db: &D1Database,
+    id: &str,
+    kind: &str,
+    source_type: &str,
+    source_id: &str,
+    exercise_id: Option<&str>,
+    skill_id: &str,
+    occurred_at: DateTime<Utc>,
+) -> Result<()> {
+    db.prepare(
+        "INSERT INTO passage_encounters \
+         (id,kind,source_type,source_id,exercise_id,skill_id,occurred_at) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+    )
+    .bind(&[
+        js_str(id),
+        js_str(kind),
+        js_str(source_type),
+        js_str(source_id),
+        js_opt_str(exercise_id),
+        js_str(skill_id),
+        js_str(&occurred_at.to_rfc3339()),
+    ])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+pub async fn get_passage_encounter(
+    db: &D1Database,
+    encounter_id: &str,
+) -> Result<Option<PassageEncounterRow>> {
+    db.prepare(
+        "SELECT kind,source_type,source_id,exercise_id,skill_id \
+         FROM passage_encounters WHERE id=?1",
+    )
+    .bind(&[js_str(encounter_id)])?
+    .first::<PassageEncounterRow>(None)
+    .await
+}
+
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct ContentRecallItemRow {
     pub exercise_id: String,
@@ -3526,6 +3752,22 @@ pub async fn get_content_recall_item(
     }
 }
 
+pub async fn get_content_recall_item_for_source(
+    db: &D1Database,
+    source_type: &str,
+    source_id: &str,
+) -> Result<Option<ContentRecallItemRow>> {
+    db.prepare(
+        "SELECT c.*,m.next_review_at AS next_review_at,m.last_review_at AS last_review_at, \
+         m.state AS memory_state FROM content_recall_items c \
+         LEFT JOIN practice_memory m ON m.exercise_id=c.exercise_id \
+         WHERE c.source_type=?1 AND c.source_id=?2 LIMIT 1",
+    )
+    .bind(&[js_str(source_type), js_str(source_id)])?
+    .first::<ContentRecallItemRow>(None)
+    .await
+}
+
 pub async fn list_content_recall_items(db: &D1Database) -> Result<Vec<ContentRecallItemRow>> {
     match db
         .prepare(
@@ -3608,12 +3850,17 @@ pub async fn insert_content_recall_attempt(
     computed_grade: u8,
     is_delayed_first: bool,
     now: DateTime<Utc>,
+    encounter_id: Option<&str>,
 ) -> Result<()> {
     db.prepare(
         "INSERT INTO content_recall_attempts \
-         (id, exercise_id, skill_id, response_text, is_first_attempt, used_hint, assisted, \
-          is_correct, verdict, computed_grade, is_delayed_first, created_at) \
-         VALUES (?1,?2,?3,?4,1,?5,?5,?6,?7,?8,?9,?10)",
+         (id,exercise_id,skill_id,response_text,is_first_attempt,used_hint,assisted, \
+          is_correct,verdict,computed_grade,is_delayed_first,created_at,encounter_id,source_exposed_at) \
+         VALUES (?1,?2,?3,?4, \
+           CASE WHEN ?11 IS NULL THEN 1 \
+                WHEN EXISTS (SELECT 1 FROM content_recall_attempts WHERE encounter_id=?11) THEN 0 \
+                ELSE 1 END, \
+           ?5,?5,?6,?7,?8,?9,?10,?11,NULL)",
     )
     .bind(&[
         js_str(id),
@@ -3626,6 +3873,7 @@ pub async fn insert_content_recall_attempt(
         js_i64(computed_grade as i64),
         js_bool(is_delayed_first),
         js_str(&now.to_rfc3339()),
+        js_opt_str(encounter_id),
     ])?
     .run()
     .await?;
@@ -3656,6 +3904,17 @@ pub async fn list_content_annotations(
         Ok(res) => Ok(res.results()?),
         Err(_) => Ok(Vec::new()),
     }
+}
+
+pub async fn get_content_annotation(
+    db: &D1Database,
+    content_type: &str,
+    content_id: &str,
+) -> Result<Option<ContentAnnotationRow>> {
+    db.prepare("SELECT * FROM content_annotations WHERE content_type=?1 AND content_id=?2")
+        .bind(&[js_str(content_type), js_str(content_id)])?
+        .first::<ContentAnnotationRow>(None)
+        .await
 }
 
 pub async fn upsert_content_annotation(db: &D1Database, row: &ContentAnnotationRow) -> Result<()> {

@@ -94,26 +94,32 @@ pub(crate) async fn load_effective_practice_curriculum(
     Ok(cur)
 }
 
-fn retention_prediction(
-    memory: Option<&tutor_core::practice::engine::PracticeMemoryRecord>,
-    profile: Option<&tutor_core::models::LearnerProfile>,
-    now: chrono::DateTime<Utc>,
-) -> Option<f64> {
-    let memory = memory?;
-    let last = memory.last_review_at?;
-    let weights = tutor_core::fsrs::FsrsWeights::from_json_opt(
-        profile.and_then(|p| p.fsrs_weights_json.as_deref()),
-    );
-    let elapsed = (now - last).num_seconds().max(0) as f64 / 86_400.0;
-    Some(tutor_core::fsrs::retrievability(
-        elapsed,
-        memory.stability,
-        &weights,
-    ))
-}
-
 fn unauthorized() -> Result<Response> {
     Ok(Response::from_json(&json!({ "error": "Unauthorized" }))?.with_status(401))
+}
+
+fn new_presentation(set: &mut ActivePracticeSet) -> Result<Option<String>> {
+    if set.intro_dismissed && set.slots.get(set.current_idx).is_some() {
+        let id = oauth::random_base64url(24)?;
+        set.presentation_id = Some(id.clone());
+        Ok(Some(id))
+    } else {
+        set.presentation_id = None;
+        Ok(None)
+    }
+}
+
+pub(crate) async fn curriculum_has_skill(db: &D1Database, skill_id: &str) -> Result<bool> {
+    if skill_id.is_empty()
+        || skill_id.len() > 96
+        || !skill_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+    {
+        return Ok(false);
+    }
+    let cur = load_effective_practice_curriculum(db).await?;
+    Ok(find_skill(&cur, skill_id).is_some())
 }
 
 fn signal_from_state_row(r: &db::PracticeSkillStateRow) -> LearnerSkillSignal {
@@ -305,6 +311,7 @@ pub async fn handle_practice_home(req: Request, ctx: RouteContext<()>) -> Result
     let graph_eval = evaluate_embedded_graph(&signals, active_qc_level, &interests);
 
     let active_set = db::get_practice_active_set(&db).await?;
+    let presentation_id = db::get_practice_presentation_id(&db).await?;
     let memory = db::list_practice_memory(&db).await?;
     let delayed_retention = db::compute_delayed_retention_stats(&db).await?;
     let retrieval_days = db::list_retrieval_days(&db).await?;
@@ -422,6 +429,7 @@ pub async fn handle_practice_home(req: Request, ctx: RouteContext<()>) -> Result
                 "skill": skill_dto,
                 "exercise": ex,
                 "calendar": cal,
+                "presentation_id": presentation_id.clone(),
             }))
         })
     });
@@ -573,7 +581,7 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
 
     // Always resume an unfinished set before starting another unless explicitly forced/switched
     if !payload.force_new {
-        if let Some(existing_set) = db::get_practice_active_set(&db).await? {
+        if let Some((mut existing_set, snapshot, _)) = db::practice_snapshot(&db).await? {
             let same_skill = payload
                 .skill_id
                 .as_deref()
@@ -581,12 +589,28 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
             let same_mode = payload.mode.is_none_or(|m| m == existing_set.mode);
             if !existing_set.finished && same_skill && same_mode {
                 if let Some((sk, ex, cal)) = current_slot_payload(&cur, &existing_set) {
+                    let presentation_id = new_presentation(&mut existing_set)?;
+                    if let Some(id) = presentation_id.as_deref() {
+                        if !db::commit_practice_presentation(
+                            &db,
+                            &snapshot,
+                            &existing_set,
+                            now,
+                            vec![],
+                            id,
+                        )
+                        .await?
+                        {
+                            return Response::error("Practice changed", 409);
+                        }
+                    }
                     return Response::from_json(&json!({
                         "resumed": true,
                         "set": existing_set,
                         "skill": sk,
                         "exercise": ex,
                         "calendar": cal,
+                        "presentation_id": presentation_id,
                     }));
                 }
                 return Response::error("Saved exercise unavailable; set preserved", 409);
@@ -606,7 +630,7 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
         .unwrap_or(QcLevel::Qc3);
 
     let memory = db::list_practice_memory(&db).await?;
-    let recall_evidence = db::list_recall_evidence(&db).await?;
+    let recall_evidence = db::list_recall_evidence(&db).await.unwrap_or_default();
     let mode = payload.mode.unwrap_or(PracticeMode::Standard);
 
     let target_skill_id = payload.skill_id.unwrap_or_else(|| {
@@ -632,7 +656,7 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
     let existing_row = state_map.get(&target_skill_id);
     let sets_completed = existing_row.map(|r| r.sets_completed).unwrap_or(0);
     let recent_errs = db::list_recent_error_categories_for_skill(&db, &target_skill_id).await?;
-    let prior_ids = db::list_prior_attempted_exercise_ids(&db, &target_skill_id).await?;
+    let (prior_ids, probe_due) = db::practice_exposure_history(&db, &target_skill_id, now).await?;
     let set_id = format!("pset_{}", oauth::random_base64url(10)?);
 
     let Some(mut set) = tutor_core::practice::engine::build_practice_set_ranked(
@@ -646,6 +670,7 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
         sets_completed,
         set_id,
         &recall_evidence,
+        probe_due,
         now,
     ) else {
         return Response::error("Unknown skill_id", 404);
@@ -667,7 +692,8 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
             }
         }
     }
-    db::save_practice_active_set(&db, &set, now).await?;
+    let presentation_id = new_presentation(&mut set)?;
+    db::save_practice_active_set(&db, &set, presentation_id.as_deref(), now).await?;
 
     let cur_status = existing_row
         .map(|r| SkillStatus::from_str_lossy(&r.status))
@@ -705,12 +731,14 @@ pub async fn handle_practice_start(mut req: Request, ctx: RouteContext<()>) -> R
         "skill": sk,
         "exercise": ex,
         "calendar": cal,
+        "presentation_id": presentation_id,
     }))
 }
 
 #[derive(Deserialize)]
 struct CheckPracticeBody {
     set_id: String,
+    presentation_id: Option<String>,
     response_text: String,
     #[serde(default)]
     used_hint: bool,
@@ -720,12 +748,24 @@ struct CheckPracticeBody {
     assistance: Option<AssistanceFlags>,
     first_hint_ms: Option<u32>,
     first_check_ms: Option<u32>,
-    observation_id: Option<String>,
+    #[serde(default)]
+    prompt_played: bool,
 }
 
 pub async fn handle_practice_observe(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
     if oauth::authenticate_player(&req, &ctx.env).await?.is_none() {
         return unauthorized();
+    }
+    // Browser JSON snapshots have a known size. Reject unbounded streams
+    // before buffering; parse_observation also checks the decoded byte count.
+    if req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_none_or(|n| n > tutor_core::practice::intelligence::MAX_OBSERVATION_BYTES)
+        || req.headers().has("Content-Encoding")?
+    {
+        return Response::error("Invalid observation size", 413);
     }
     let body = req.text().await?;
     let Some(clean) = tutor_core::practice::intelligence::parse_observation(&body) else {
@@ -733,23 +773,31 @@ pub async fn handle_practice_observe(mut req: Request, ctx: RouteContext<()>) ->
     };
     let db = ctx.env.d1("DB")?;
     let now = Utc::now().to_rfc3339();
-    db::prepare_learning_observation(&db, &clean, &now)?
-        .run()
-        .await?;
-    // Bounded retention: observations support short iteration, not permanent surveillance.
-    let _ = db
-        .prepare("DELETE FROM learning_observations WHERE created_at < strftime('%Y-%m-%dT%H:%M:%S','now','-90 days')")
-        .run()
-        .await;
+    let results = db.batch(vec![
+        db::prepare_learning_observation(&db, &clean, &now)?,
+        db.prepare("DELETE FROM learning_observations \
+                    WHERE coalesce(updated_at,created_at) < strftime('%Y-%m-%dT%H:%M:%S','now','-90 days')"),
+    ]).await?;
+    let accepted = results
+        .first()
+        .ok_or_else(|| worker::Error::RustError("Missing observation write result".into()))?
+        .meta()?
+        .and_then(|meta| meta.changes)
+        == Some(1);
+    if !accepted {
+        return Response::error("Invalid observation", 400);
+    }
     Response::from_json(&json!({ "ok": true }))
 }
 
 #[derive(Deserialize, Default)]
 struct AssistPracticeBody {
     set_id: String,
+    presentation_id: Option<String>,
     slot_index: Option<usize>,
     assistance: Option<AssistanceFlags>,
     current_draft: Option<String>,
+    exposure_kind: Option<String>,
 }
 
 pub async fn handle_practice_assist(mut req: Request, ctx: RouteContext<()>) -> Result<Response> {
@@ -761,31 +809,91 @@ pub async fn handle_practice_assist(mut req: Request, ctx: RouteContext<()>) -> 
     let db = ctx.env.d1("DB")?;
     let now = Utc::now();
 
-    let Some((mut set, snapshot)) = db::practice_snapshot(&db).await? else {
+    let Some((mut set, snapshot, presentation_id)) = db::practice_snapshot(&db).await? else {
         return Response::error("No active practice set", 404);
     };
     if payload.set_id != set.set_id || payload.slot_index != Some(set.current_idx) {
         return Response::error("Practice changed", 409);
     }
+    if payload.presentation_id.as_deref() != presentation_id.as_deref() {
+        return Response::error("Practice changed", 409);
+    }
+    if payload
+        .exposure_kind
+        .as_deref()
+        .is_some_and(|kind| !matches!(kind, "help" | "source" | "reveal" | "audio"))
+    {
+        return Response::error("Invalid exposure kind", 400);
+    }
 
-    if let Some(slot) = set.slots.get_mut(set.current_idx) {
-        if slot.completed {
-            return Response::from_json(&json!({"ok": true, "set": set}));
-        }
+    let mut writes = Vec::new();
+    if let Some(slot_snapshot) = set.slots.get(set.current_idx).cloned() {
+        let kind = payload.exposure_kind.as_deref().unwrap_or_else(|| {
+            if payload
+                .assistance
+                .as_ref()
+                .is_some_and(|flags| flags.revealed_solution)
+            {
+                "reveal"
+            } else {
+                "help"
+            }
+        });
         if let Some(flags) = payload.assistance {
-            slot.assistance.merge_from(flags);
+            if flags.is_assisted() {
+                let event_id = format!("pex_{}", oauth::random_base64url(16)?);
+                writes.push(db::prepare_practice_exposure_event(
+                    &db,
+                    &set,
+                    presentation_id.as_deref(),
+                    kind,
+                    &event_id,
+                    now,
+                    Some(&snapshot),
+                )?);
+                if slot_snapshot.first_attempt_done {
+                    if !db::post_check_exposure_exists(
+                        &db,
+                        presentation_id.as_deref(),
+                        &set.set_id,
+                        &slot_snapshot.exercise_id,
+                    )
+                    .await?
+                    {
+                        return Response::error("Practice changed", 409);
+                    }
+                    writes.push(db::prepare_post_check_exposure(
+                        &db,
+                        &snapshot,
+                        presentation_id.as_deref(),
+                        &set.set_id,
+                        &slot_snapshot.exercise_id,
+                        now,
+                    )?);
+                }
+            }
+            if !slot_snapshot.completed {
+                if let Some(slot) = set.slots.get_mut(set.current_idx) {
+                    slot.assistance.merge_from(flags);
+                }
+            }
         }
-        if let Some(draft) = payload.current_draft {
-            slot.current_draft = Some(draft);
+        if !slot_snapshot.completed {
+            if let Some(draft) = payload.current_draft {
+                if let Some(slot) = set.slots.get_mut(set.current_idx) {
+                    slot.current_draft = Some(draft);
+                }
+            }
         }
     }
-    if !db::commit_practice_step(&db, &snapshot, &set, now, vec![]).await? {
+    if !db::commit_practice_step(&db, &snapshot, &set, now, writes).await? {
         return Response::error("Practice changed", 409);
     }
     Response::from_json(&json!({
         "ok": true,
         "stale_ignored": false,
         "set": set,
+        "presentation_id": presentation_id,
     }))
 }
 
@@ -802,10 +910,13 @@ pub async fn handle_practice_check(mut req: Request, ctx: RouteContext<()>) -> R
     let now = Utc::now();
     let cur = load_effective_practice_curriculum(&db).await?;
 
-    let Some((mut set, snapshot)) = db::practice_snapshot(&db).await? else {
+    let Some((mut set, snapshot, presentation_id)) = db::practice_snapshot(&db).await? else {
         return Response::error("No active practice set", 404);
     };
     if payload.set_id != set.set_id || payload.slot_index != Some(set.current_idx) {
+        return Response::error("Practice changed", 409);
+    }
+    if payload.presentation_id.as_deref() != presentation_id.as_deref() {
         return Response::error("Practice changed", 409);
     }
     let Some(slot) = set.slots.get(set.current_idx).cloned() else {
@@ -828,8 +939,6 @@ pub async fn handle_practice_check(mut req: Request, ctx: RouteContext<()>) -> R
     }
 
     let existing_mem = db::get_practice_memory(&db, &ex.id).await?;
-    let profile = db::get_profile(&db).await?;
-    let predicted = retention_prediction(existing_mem.as_ref(), profile.as_ref(), now);
     let update = record_slot_submission_with_context(
         &mut set,
         ex,
@@ -871,6 +980,18 @@ pub async fn handle_practice_check(mut req: Request, ctx: RouteContext<()>) -> R
             // Optional client observations belong to the attempt only, never
             // to the grading flags, active set, or memory update.
             let mut detail = json!(upd.assistance);
+            detail["policy"] = json!(2);
+            if ex.prompt_audio.is_none() {
+                detail["prompt_mode"] = json!("text");
+            } else if payload.prompt_played {
+                detail["prompt_mode"] = json!("audio");
+            }
+            if updated_slot.is_remediation || updated_slot.is_requeued_error {
+                detail["remedial"] = json!(true);
+            }
+            if updated_slot.held_out && upd.is_first_attempt {
+                detail["held_out"] = json!(true);
+            }
             if let Some(check) = payload
                 .first_check_ms
                 .filter(|&ms| upd.is_first_attempt && ms <= 180_000)
@@ -884,11 +1005,7 @@ pub async fn handle_practice_check(mut req: Request, ctx: RouteContext<()>) -> R
                 }
             }
             if upd.is_first_attempt {
-                if let Some(id) = payload
-                    .observation_id
-                    .as_deref()
-                    .filter(|id| tutor_core::practice::intelligence::valid_observation_id(id))
-                {
+                if let Some(id) = presentation_id.as_deref() {
                     detail["observation_id"] = json!(id);
                 }
             }
@@ -918,7 +1035,7 @@ pub async fn handle_practice_check(mut req: Request, ctx: RouteContext<()>) -> R
                 updated_slot.initial_draft.as_deref(),
                 Some(ex.effective_feature_tag()),
                 ex.expected_token_bucket(),
-                predicted,
+                upd.fsrs_update.as_ref().and_then(|f| f.predicted_retention),
                 now,
             )?);
 
@@ -970,6 +1087,7 @@ pub async fn handle_practice_check(mut req: Request, ctx: RouteContext<()>) -> R
 #[derive(Deserialize, Default)]
 struct AdvancePracticeBody {
     set_id: String,
+    presentation_id: Option<String>,
     slot_index: Option<usize>,
     #[serde(default)]
     dismiss_intro: bool,
@@ -989,16 +1107,24 @@ pub async fn handle_practice_advance(mut req: Request, ctx: RouteContext<()>) ->
     let now = Utc::now();
     let cur = load_effective_practice_curriculum(&db).await?;
 
-    let Some((mut set, snapshot)) = db::practice_snapshot(&db).await? else {
+    let Some((mut set, snapshot, presentation_id)) = db::practice_snapshot(&db).await? else {
         return Response::error("No active practice set", 404);
     };
 
     if payload.set_id != set.set_id || payload.slot_index != Some(set.current_idx) {
         return Response::error("Practice changed", 409);
     }
+    if payload.presentation_id.as_deref() != presentation_id.as_deref() {
+        return Response::error("Practice changed", 409);
+    }
     if payload.dismiss_intro {
         set.intro_dismissed = true;
-        if !db::commit_practice_step(&db, &snapshot, &set, now, vec![]).await? {
+        let next_presentation = new_presentation(&mut set)?;
+        if let Some(id) = next_presentation.as_deref() {
+            if !db::commit_practice_presentation(&db, &snapshot, &set, now, vec![], id).await? {
+                return Response::error("Practice changed", 409);
+            }
+        } else if !db::commit_practice_step(&db, &snapshot, &set, now, vec![]).await? {
             return Response::error("Practice changed", 409);
         }
         let Some((sk, ex, cal)) = current_slot_payload(&cur, &set) else {
@@ -1010,6 +1136,7 @@ pub async fn handle_practice_advance(mut req: Request, ctx: RouteContext<()>) ->
             "skill": sk,
             "exercise": ex,
             "calendar": cal,
+            "presentation_id": next_presentation,
         }));
     }
 
@@ -1026,7 +1153,26 @@ pub async fn handle_practice_advance(mut req: Request, ctx: RouteContext<()>) ->
             if let Some(slot) = set.slots.get_mut(set.current_idx) {
                 slot.assistance.revealed_solution = true;
             }
-            if !slot_snapshot.first_attempt_done {
+            let event_id = format!("pex_{}", oauth::random_base64url(16)?);
+            writes.push(db::prepare_practice_exposure_event(
+                &db,
+                &set,
+                presentation_id.as_deref(),
+                "reveal",
+                &event_id,
+                now,
+                Some(&snapshot),
+            )?);
+            if slot_snapshot.first_attempt_done {
+                writes.push(db::prepare_post_check_exposure(
+                    &db,
+                    &snapshot,
+                    presentation_id.as_deref(),
+                    &set.set_id,
+                    &slot_snapshot.exercise_id,
+                    now,
+                )?);
+            } else {
                 if let Some(ex) = find_exercise(&cur, &slot_snapshot.exercise_id) {
                     let expected_primary = ex
                         .accepted
@@ -1058,9 +1204,6 @@ pub async fn handle_practice_advance(mut req: Request, ctx: RouteContext<()>) ->
                     };
                     let reveal_req_id = format!("reveal_{}_{}", set.set_id, slot_snapshot.slot_id);
                     let existing_mem = db::get_practice_memory(&db, &ex.id).await?;
-                    let profile = db::get_profile(&db).await?;
-                    let predicted =
-                        retention_prediction(existing_mem.as_ref(), profile.as_ref(), now);
                     if let Some(upd) = record_slot_submission_with_context(
                         &mut set,
                         ex,
@@ -1080,7 +1223,11 @@ pub async fn handle_practice_advance(mut req: Request, ctx: RouteContext<()>) ->
                                 &db, &snapshot, &ex.id, false, now,
                             )?);
                             let att_id = format!("patt_{}", oauth::random_base64url(10)?);
-                            let assist_json = serde_json::to_string(&upd.assistance).ok();
+                            let mut detail = json!(upd.assistance);
+                            if slot_snapshot.is_remediation || slot_snapshot.is_requeued_error {
+                                detail["remedial"] = json!(true);
+                            }
+                            let assist_json = serde_json::to_string(&detail).ok();
                             writes.push(db::prepare_practice_attempt(
                                 &db,
                                 &snapshot,
@@ -1105,7 +1252,7 @@ pub async fn handle_practice_advance(mut req: Request, ctx: RouteContext<()>) ->
                                 slot_snapshot.initial_draft.as_deref(),
                                 Some(ex.effective_feature_tag()),
                                 ex.expected_token_bucket(),
-                                predicted,
+                                None,
                                 now,
                             )?);
 
@@ -1219,7 +1366,12 @@ pub async fn handle_practice_advance(mut req: Request, ctx: RouteContext<()>) ->
         }));
     }
 
-    if !db::commit_practice_step(&db, &snapshot, &set, now, writes).await? {
+    let next_presentation = new_presentation(&mut set)?;
+    if let Some(id) = next_presentation.as_deref() {
+        if !db::commit_practice_presentation(&db, &snapshot, &set, now, writes, id).await? {
+            return Response::error("Practice changed", 409);
+        }
+    } else if !db::commit_practice_step(&db, &snapshot, &set, now, writes).await? {
         return Response::error("Practice changed", 409);
     }
     let Some((sk, ex, cal)) = current_slot_payload(&cur, &set) else {
@@ -1231,6 +1383,7 @@ pub async fn handle_practice_advance(mut req: Request, ctx: RouteContext<()>) ->
         "skill": sk,
         "exercise": ex,
         "calendar": cal,
+        "presentation_id": next_presentation,
     }))
 }
 
@@ -1372,6 +1525,7 @@ struct PracticeChatBody {
     #[serde(default)]
     practice_later: bool,
     set_id: String,
+    presentation_id: Option<String>,
     slot_index: Option<usize>,
     message: String,
     current_draft: Option<String>,
@@ -1595,10 +1749,13 @@ pub async fn handle_practice_chat(mut req: Request, ctx: RouteContext<()>) -> Re
     let db = ctx.env.d1("DB")?;
     let now = Utc::now();
     let cur = load_effective_practice_curriculum(&db).await?;
-    let Some((mut set, snapshot)) = db::practice_snapshot(&db).await? else {
+    let Some((mut set, snapshot, presentation_id)) = db::practice_snapshot(&db).await? else {
         return Response::error("No active practice set", 404);
     };
     if payload.set_id != set.set_id || payload.slot_index != Some(set.current_idx) {
+        return Response::error("Practice changed", 409);
+    }
+    if payload.presentation_id.as_deref() != presentation_id.as_deref() {
         return Response::error("Practice changed", 409);
     }
     let Some((sk, ex, _cal)) = current_slot_payload(&cur, &set) else {
@@ -1742,9 +1899,10 @@ pub async fn handle_practice_chat(mut req: Request, ctx: RouteContext<()>) -> Re
             .hint
             .as_deref()
             .is_some_and(|hint| advice.reply.trim() == hint.trim());
-    let helped = !payload.practice_later
-        && (revealed_target || hint_given || selected.is_some_and(|(item, _)| item.id == ex.id))
-        && !set.slots[set.current_idx].completed;
+    let content_helped = !payload.practice_later
+        && (revealed_target || hint_given || selected.is_some_and(|(item, _)| item.id == ex.id));
+    let helped = content_helped && !set.slots[set.current_idx].completed;
+    let mut writes = Vec::new();
     if helped {
         let slot = &mut set.slots[set.current_idx];
         slot.assistance.used_chat_target_reveal |= revealed_target;
@@ -1753,13 +1911,45 @@ pub async fn handle_practice_chat(mut req: Request, ctx: RouteContext<()>) -> Re
             slot.current_draft = Some(draft);
         }
     }
-    let mut writes = Vec::new();
+    if content_helped {
+        let event_id = format!("pex_{}", oauth::random_base64url(16)?);
+        writes.push(db::prepare_practice_exposure_event(
+            &db,
+            &set,
+            presentation_id.as_deref(),
+            if revealed_target { "reveal" } else { "help" },
+            &event_id,
+            now,
+            Some(&snapshot),
+        )?);
+        if set.slots[set.current_idx].first_attempt_done {
+            let exercise_id = set.slots[set.current_idx].exercise_id.clone();
+            if !db::post_check_exposure_exists(
+                &db,
+                presentation_id.as_deref(),
+                &set.set_id,
+                &exercise_id,
+            )
+            .await?
+            {
+                return Response::error("Practice changed", 409);
+            }
+            writes.push(db::prepare_post_check_exposure(
+                &db,
+                &snapshot,
+                presentation_id.as_deref(),
+                &set.set_id,
+                &exercise_id,
+                now,
+            )?);
+        }
+    }
     let mut added = false;
     if let Some((target, _)) = target {
         added = focus::schedule(&mut set, &cur, target, true);
         writes.push(db::prepare_chat_focus(&db, &snapshot, target, Utc::now())?);
     }
-    if (helped || target.is_some())
+    if (content_helped || target.is_some())
         && !db::commit_practice_step(&db, &snapshot, &set, now, writes).await?
     {
         return Response::error("Practice changed", 409);
@@ -1770,6 +1960,7 @@ pub async fn handle_practice_chat(mut req: Request, ctx: RouteContext<()>) -> Re
         "stale_ignored": false,
         "reply": advice.reply,
         "helped": helped,
+        "content_helped": content_helped,
         "review_topic": target.map(|(_,title)| title),
         "review_added": added,
         "used_chat_target_reveal": revealed_target,

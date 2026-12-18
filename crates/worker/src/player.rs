@@ -22,10 +22,11 @@ use tutor_core::practice::comprehension::{
     fallback_questions, parse_ai_questions, parse_stored_questions, question_exercise_id,
     schedule_comprehension_review, COMPREHENSION_PROMPT_VERSION, COMPREHENSION_SKILL_ID,
 };
+use tutor_core::practice::podcast_drill::PodcastListeningDrill;
 use tutor_core::taxonomy::{
     Authorship, CspsLevel, DistributionScope, QcLevel, ScoringMode, TrackMode,
 };
-use worker::{Headers, HttpMetadata, Range, Request, Response, Result, RouteContext};
+use worker::{D1Database, Headers, HttpMetadata, Range, Request, Response, Result, RouteContext};
 
 fn unauthorized() -> Result<Response> {
     Ok(Response::from_json(&json!({ "error": "Unauthorized" }))?.with_status(401))
@@ -1218,12 +1219,41 @@ pub async fn handle_list_immersion_clips(req: Request, ctx: RouteContext<()>) ->
     Response::from_json(&json!({ "clips": clips }))
 }
 
+async fn select_podcast_drill(
+    db: &D1Database,
+    exclude_ids: &HashSet<String>,
+    feed_filter: Option<&str>,
+) -> Result<(Option<(db::ImmersionClipRow, PodcastListeningDrill)>, usize)> {
+    let rows = db::list_immersion_clips(db, "drill", 60).await?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        if let Some(feed) = feed_filter {
+            if row.feed_name.as_str() != feed && row.source_title.as_str() != feed {
+                continue;
+            }
+        }
+        if let Some(drill) = tutor_core::practice::podcast_drill::build_podcast_listening_drill(
+            &row.id,
+            &row.transcript,
+        ) {
+            candidates.push((row, drill));
+        }
+    }
+    let total_available = candidates.len();
+    let chosen = candidates
+        .iter()
+        .find(|(row, _)| !exclude_ids.contains(&row.id))
+        .or_else(|| candidates.first())
+        .map(|(row, drill)| (row.clone(), drill.clone()));
+    Ok((chosen, total_available))
+}
+
 pub async fn handle_get_podcast_drill(req: Request, ctx: RouteContext<()>) -> Result<Response> {
     if oauth::authenticate_player(&req, &ctx.env).await?.is_none() {
         return unauthorized();
     }
     let url = req.url()?;
-    let mut exclude_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut exclude_ids: HashSet<String> = HashSet::new();
     let mut feed_filter: Option<String> = None;
     for (k, v) in url.query_pairs() {
         match k.as_ref() {
@@ -1238,27 +1268,8 @@ pub async fn handle_get_podcast_drill(req: Request, ctx: RouteContext<()>) -> Re
     }
 
     let db = ctx.env.d1("DB")?;
-    let rows = db::list_immersion_clips(&db, "drill", 60).await?;
-    let mut candidates = Vec::new();
-    for r in rows {
-        if let Some(ref f) = feed_filter {
-            if &r.feed_name != f && &r.source_title != f {
-                continue;
-            }
-        }
-        if let Some(drill) =
-            tutor_core::practice::podcast_drill::build_podcast_listening_drill(&r.id, &r.transcript)
-        {
-            candidates.push((r, drill));
-        }
-    }
-
-    let total_available = candidates.len();
-    let chosen = candidates
-        .iter()
-        .find(|(r, _)| !exclude_ids.contains(&r.id))
-        .or_else(|| candidates.first());
-
+    let (chosen, total_available) =
+        select_podcast_drill(&db, &exclude_ids, feed_filter.as_deref()).await?;
     let Some((clip, drill)) = chosen else {
         return Response::from_json(&json!({
             "drill": null,
@@ -1267,8 +1278,107 @@ pub async fn handle_get_podcast_drill(req: Request, ctx: RouteContext<()>) -> Re
     };
 
     Response::from_json(&json!({
-        "drill": masked_drill(clip, drill),
+        "drill": masked_drill(&clip, &drill),
         "total_available": total_available
+    }))
+}
+
+#[derive(Deserialize)]
+struct PodcastDrillPresentBody {
+    clip_id: Option<String>,
+    path_skill: Option<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    feed: Option<String>,
+}
+
+pub async fn handle_present_podcast_drill(
+    mut req: Request,
+    ctx: RouteContext<()>,
+) -> Result<Response> {
+    if oauth::authenticate_player(&req, &ctx.env).await?.is_none() {
+        return unauthorized();
+    }
+    let body = req.text().await?;
+    let payload: PodcastDrillPresentBody = match serde_json::from_str(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return Response::error(
+                format!("Invalid podcast presentation payload: {error}"),
+                400,
+            )
+        }
+    };
+    let db = ctx.env.d1("DB")?;
+    let requested_clip = payload.clip_id.as_deref().map(str::trim);
+    if payload.clip_id.is_some() && requested_clip.is_none_or(str::is_empty) {
+        return Response::error("Invalid clip_id", 400);
+    }
+    let (chosen, total_available) = if let Some(clip_id) = requested_clip {
+        let Some(clip) = db::get_drill_clip_by_id(&db, clip_id).await? else {
+            return Response::error("Clip not found", 404);
+        };
+        let Some(drill) = tutor_core::practice::podcast_drill::build_podcast_listening_drill(
+            &clip.id,
+            &clip.transcript,
+        ) else {
+            return Response::error("Clip cannot form a listening drill", 400);
+        };
+        (Some((clip, drill)), 1)
+    } else {
+        let exclude_ids: HashSet<String> = payload
+            .exclude
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect();
+        let feed = payload
+            .feed
+            .as_deref()
+            .filter(|feed| !feed.is_empty() && *feed != "ALL");
+        select_podcast_drill(&db, &exclude_ids, feed).await?
+    };
+    let Some((clip, drill)) = chosen else {
+        return Response::from_json(&json!({
+            "drill": null,
+            "total_available": total_available,
+            "encounter_id": null,
+            "presented_at": null,
+        }));
+    };
+
+    let now = Utc::now();
+    let Some(skill_id) = crate::learning_path::resolve_podcast_skill(
+        &db,
+        &clip.id,
+        &clip.source_title,
+        &clip.transcript,
+        payload.path_skill.as_deref(),
+    )
+    .await?
+    else {
+        return Response::error("Invalid path_skill", 400);
+    };
+    let recall_item = db::get_content_recall_item_for_source(&db, "podcast_clip", &clip.id).await?;
+    let encounter_id = oauth::random_base64url(24)?;
+    db::insert_passage_encounter(
+        &db,
+        &encounter_id,
+        "podcast_drill",
+        "podcast_clip",
+        &clip.id,
+        recall_item.as_ref().map(|item| item.exercise_id.as_str()),
+        &skill_id,
+        now,
+    )
+    .await?;
+    Response::from_json(&json!({
+        "drill": masked_drill(&clip, &drill),
+        "total_available": total_available,
+        "encounter_id": encounter_id,
+        "presented_at": now.to_rfc3339(),
+        "skill_id": skill_id,
     }))
 }
 
@@ -1412,6 +1522,7 @@ struct PodcastDrillCheckBody {
     used_hint: Option<bool>,
     path_skill: Option<String>,
     path_reason: Option<String>,
+    encounter_id: Option<String>,
 }
 
 pub async fn handle_check_podcast_drill(
@@ -1433,6 +1544,45 @@ pub async fn handle_check_podcast_drill(
     let Some(clip) = db::get_clip_by_id(&db, payload.clip_id.trim()).await? else {
         return Response::error("Clip not found", 404);
     };
+    let source_title = db::get_source_by_id(&db, &clip.source_id)
+        .await?
+        .map(|source| source.title)
+        .unwrap_or_else(|| "Québec podcast".to_string());
+    let Some(attribution_skill) = crate::learning_path::resolve_podcast_skill(
+        &db,
+        &clip.id,
+        &source_title,
+        &clip.transcript,
+        payload.path_skill.as_deref(),
+    )
+    .await?
+    else {
+        return Response::error("Invalid path_skill", 400);
+    };
+    if let Some(encounter_id) = payload.encounter_id.as_deref() {
+        let encounter = db::get_passage_encounter(&db, encounter_id).await?;
+        let valid = encounter.as_ref().is_some_and(|encounter| {
+            encounter.kind == "podcast_drill"
+                && encounter.source_type == "podcast_clip"
+                && encounter.source_id == clip.id
+                && encounter.skill_id == attribution_skill
+        });
+        if !valid {
+            return Response::error("Invalid encounter_id for podcast drill", 409);
+        }
+        if let Some(exercise_id) = encounter
+            .as_ref()
+            .and_then(|encounter| encounter.exercise_id.as_deref())
+        {
+            let item = db::get_content_recall_item(&db, exercise_id).await?;
+            if !item
+                .as_ref()
+                .is_some_and(|item| item.source_type == "podcast_clip" && item.source_id == clip.id)
+            {
+                return Response::error("Invalid encounter_id for podcast drill", 409);
+            }
+        }
+    }
     let Some(drill) = tutor_core::practice::podcast_drill::build_podcast_listening_drill(
         &clip.id,
         &clip.transcript,
@@ -1462,26 +1612,42 @@ pub async fn handle_check_podcast_drill(
         .path_skill
         .as_deref()
         .filter(|s| reason.is_some() && !s.is_empty() && s.len() <= 128);
-    db.prepare("INSERT INTO podcast_attempts (id,created_at,clip_id,response_text,assisted,is_correct,verdict,computed_grade,memory_json,next_review_at,path_skill,path_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
-        .bind(&[
-            db::js_str(&oauth::random_base64url(16)?),
-            db::js_str(&now.to_rfc3339()),
-            db::js_str(&clip.id),
-            db::js_str(&payload.response_text),
-            db::js_opt_i64(payload.used_hint.map(i64::from)),
-            db::js_bool(grade.passed),
-            db::js_str(grade.verdict.as_str()),
-            db::js_i64(i64::from(rating.as_u8())),
-            db::js_str(&serde_json::to_string(&memory)?),
-            db::js_str(&memory.next_review_at.to_rfc3339()),
-            db::js_opt_str(skill),
-            db::js_opt_str(reason),
-        ])?.run().await?;
+    db.prepare(
+        "INSERT INTO podcast_attempts \
+         (id,created_at,clip_id,response_text,assisted,is_correct,verdict,computed_grade, \
+          memory_json,next_review_at,path_skill,path_reason,encounter_id,is_first_attempt) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13, \
+           CASE WHEN ?13 IS NULL THEN 1 \
+                WHEN EXISTS (SELECT 1 FROM podcast_attempts WHERE encounter_id=?13) THEN 0 \
+                ELSE 1 END)",
+    )
+    .bind(&[
+        db::js_str(&oauth::random_base64url(16)?),
+        db::js_str(&now.to_rfc3339()),
+        db::js_str(&clip.id),
+        db::js_str(&payload.response_text),
+        db::js_opt_i64(payload.used_hint.map(i64::from)),
+        db::js_bool(grade.passed),
+        db::js_str(grade.verdict.as_str()),
+        db::js_i64(i64::from(rating.as_u8())),
+        db::js_str(&serde_json::to_string(&memory)?),
+        db::js_str(&memory.next_review_at.to_rfc3339()),
+        db::js_opt_str(skill),
+        db::js_opt_str(reason),
+        db::js_opt_str(payload.encounter_id.as_deref()),
+    ])?
+    .run()
+    .await?;
     let _ = db::increment_clip_play_count(&db, &clip.id, now).await;
-    let recall = crate::learning_path::mark_clip_reviewed_and_schedule(&db, &clip, skill, now)
-        .await
-        .ok()
-        .flatten();
+    let recall = crate::learning_path::mark_clip_reviewed_and_schedule(
+        &db,
+        &clip,
+        Some(attribution_skill.as_str()),
+        now,
+    )
+    .await
+    .ok()
+    .flatten();
 
     Response::from_json(&json!({
         "clip_id": clip.id,

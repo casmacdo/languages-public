@@ -133,6 +133,10 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         .get_async("/api/podcasts/clips", player::handle_list_immersion_clips)
         .get_async("/api/podcasts/drill", player::handle_get_podcast_drill)
         .post_async(
+            "/api/podcasts/drill/present",
+            player::handle_present_podcast_drill,
+        )
+        .post_async(
             "/api/podcasts/drill/check",
             player::handle_check_podcast_drill,
         )
@@ -170,8 +174,16 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             learning_path::handle_content_progress,
         )
         .post_async(
+            "/api/recall/content/present",
+            learning_path::handle_content_recall_present,
+        )
+        .post_async(
             "/api/recall/content/check",
             learning_path::handle_content_recall_check,
+        )
+        .post_async(
+            "/api/content/source-read",
+            learning_path::handle_content_source_read,
         )
         .post_async(
             "/api/practice/skill/:skill_id/skip",

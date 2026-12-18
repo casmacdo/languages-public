@@ -1015,6 +1015,7 @@
             <span id="ph-meta-plan" class="badge"></span>
             <span id="ph-meta-streak" class="badge" style="display:none;"></span>
             <span id="ph-meta-recall" class="badge" style="display:none;"></span>
+            <span id="ph-delayed-label" class="badge" style="display:none;"></span>
           </div>
           <div id="ph-targets" class="practice-targets" aria-label="Practice targets">
             <span id="ph-target-today"></span>
@@ -1073,7 +1074,6 @@
         <div class="progress-bar-lg"><div id="ph-progress-fill"></div></div>
         <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;justify-content:space-between;font-size:0.84rem;color:var(--muted);margin-bottom:0.65rem;">
           <span id="ph-progress-label">0 mastered · 0 advanced · 0 skipped / 13 skills</span>
-          <span id="ph-delayed-label" class="badge" style="display:none;">Delayed recall: 0 / 0</span>
           <span id="ph-chat-progress" class="badge" hidden></span>
           <span id="ph-due-badge" class="badge" style="display:none;">0 due reviews</span>
         </div>
@@ -1731,18 +1731,72 @@
         return res;
       }
 
+      async function recordSourceRead(contentType, contentId) {
+        if (!contentId) return null;
+        try {
+          const res = await apiFetch("/api/content/source-read", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ content_type: contentType, content_id: contentId }),
+          });
+          return res.ok ? await res.json() : null;
+        } catch (_) {
+          return null;
+        }
+      }
+
       function newObservationId() {
         const bytes = crypto.getRandomValues(new Uint8Array(16));
         return [...bytes].map(b => b.toString(16).padStart(2, "0")).join("");
       }
+      function cueArm(id) {
+        let hash = 2166136261;
+        for (const ch of id) hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619);
+        return (hash >>> 0) % 2 ? "pause" : "standard";
+      }
 
-      async function recordObservation(data) {
+      // Keep only the newest compact snapshot per ID. Retry after reconnect
+      // or authenticated startup, never on the answer/feedback critical path.
+      const outboxKey = "learning:pending:v2";
+      const pendingObservations = new Map();
+      try {
+        for (const item of JSON.parse(localStorage.getItem(outboxKey) || "[]").slice(-32)) {
+          if (item.expires > Date.now()) pendingObservations.set(item.data.id, item);
+        }
+      } catch (_) {}
+      function saveOutbox() {
         try {
-          await apiFetch("/api/practice/observe", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ revision: data.kind === "exercise" ? 2 : 1, ...data }),
-          });
+          if (pendingObservations.size) localStorage.setItem(outboxKey, JSON.stringify([...pendingObservations.values()]));
+          else localStorage.removeItem(outboxKey);
         } catch (_) {}
+      }
+      async function deliverObservation(item) {
+        const {data} = item;
+        try {
+          const res = await fetch("/api/practice/observe", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            keepalive: true, credentials: "same-origin", body: JSON.stringify(data),
+          });
+          if ((res.ok || [400,413].includes(res.status)) && pendingObservations.get(data.id) === item) {
+            pendingObservations.delete(data.id);
+            saveOutbox();
+          }
+        } catch (_) {}
+      }
+      function retryObservations() {
+        for (const [id, item] of pendingObservations) {
+          if (item.expires <= Date.now()) pendingObservations.delete(id);
+          else void deliverObservation(item);
+        }
+        saveOutbox();
+      }
+      window.addEventListener("online", retryObservations);
+      function recordObservation(data) {
+        const item = {expires: Date.now() + 86400000, data: {version: 2, ...data}};
+        pendingObservations.set(data.id, item);
+        if (pendingObservations.size > 32) pendingObservations.delete(pendingObservations.keys().next().value);
+        saveOutbox();
+        void deliverObservation(item);
       }
 
       function getAudioContext() {
@@ -1901,6 +1955,11 @@
         $("loop-b-val").textContent = `${state.loopB.toFixed(1)}s`;
       }
 
+      function recordShadowingSourceRead() {
+        const clip = state.clips[state.index];
+        return recordSourceRead("podcast_clip", clip?.id || clip?.clip_id);
+      }
+
       function togglePlay() {
         if (audio.paused) {
           if (state.loopEnabled && (audio.currentTime < state.loopA || audio.currentTime >= state.loopB)) {
@@ -1940,6 +1999,7 @@
         state.revealed = !state.revealed;
         $("transcript-box").classList.toggle("blurred", !state.revealed);
         $("btn-transcript").textContent = state.revealed ? "Hide Transcript (T)" : "Reveal Transcript (T)";
+        if (state.revealed && $("transcript-box").getClientRects().length) recordShadowingSourceRead();
       }
 
       // Synced word highlight & A-B loop enforcement via requestAnimationFrame
@@ -1967,7 +2027,10 @@
       }
       requestAnimationFrame(tick);
 
-      audio.addEventListener("play", () => { $("btn-play").textContent = "Pause (Space)"; });
+      audio.addEventListener("play", () => {
+        $("btn-play").textContent = "Pause (Space)";
+        recordShadowingSourceRead();
+      });
       audio.addEventListener("pause", () => { $("btn-play").textContent = "Play (Space)"; });
 
       // --- Zero-ML Game-Tape: MediaRecorder + Back-to-Back Playback + Web Audio Contours ---
@@ -2045,6 +2108,7 @@
         const now = ctx.currentTime + 0.05;
         const rate = SPEEDS[state.rateIdx];
 
+        recordShadowingSourceRead();
         const nativeSrc = ctx.createBufferSource();
         nativeSrc.buffer = state.nativeBuffer;
         nativeSrc.playbackRate.value = rate;
@@ -3671,29 +3735,44 @@
         b.style.display = anyAssisted(pState.assistance) ? "inline-flex" : "none";
       }
 
-      async function persistAssist(partialFlags, draft) {
+      function observeHelp(kind) {
+        const c = attemptClock;
+        if (!c || c.checked || c.waiting) return;
+        tickAttempt();
+        c.assistance ??= c.active;
+        c.helpKind ??= kind;
+        if (kind !== "choices" && kind !== "solution") c.hint ??= c.active;
+      }
+
+      async function persistAssist(partialFlags, draft, helpKind = "hint") {
         if (!pState.runner?.set) return;
         const runner = pState.runner;
-        if (runner.set.slots[runner.set.current_idx]?.completed) return;
-        if (partialFlags?.used_hint_or_example && attemptClock) {
-          attemptClock.hint ??= Math.round(performance.now() - attemptClock.start);
+        const completed = Boolean(runner.set.slots[runner.set.current_idx]?.completed);
+        if (!completed) {
+          if (anyAssisted(partialFlags)) observeHelp(partialFlags.exposed_choices ? "choices" :
+            partialFlags.revealed_solution ? "solution" : helpKind);
+          Object.assign(pState.assistance, partialFlags || {});
+          if (partialFlags?.used_hint_or_example) pState.usedHint = true;
+          updateAssistBadge();
         }
-        Object.assign(pState.assistance, partialFlags || {});
-        if (partialFlags?.used_hint_or_example) pState.usedHint = true;
-        updateAssistBadge();
+        const exposureKind = helpKind === "solution" ? "reveal" :
+          ["lesson", "transcript", "glossary"].includes(helpKind) ? "source" :
+          helpKind === "audio" ? "audio" : "help";
         try {
           const res = await apiFetch("/api/practice/assist", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               set_id: runner.set.set_id, slot_index: runner.set.current_idx,
-              assistance: pState.assistance,
-              current_draft: draft !== undefined ? draft : null,
+              presentation_id: runner.presentation_id,
+              assistance: completed ? (partialFlags || {}) : pState.assistance,
+              current_draft: completed ? null : (draft !== undefined ? draft : null),
+              exposure_kind: exposureKind,
             }),
           });
           if (res.ok) {
             const data = await res.json();
-            if (runner === pState.runner && data.set && !data.stale_ignored && !runner.set.slots[runner.set.current_idx]?.completed) {
+            if (!completed && runner === pState.runner && data.set && !data.stale_ignored) {
               pState.runner.set = data.set;
               const s = data.set.slots?.[data.set.current_idx];
               if (s?.assistance) {
@@ -3705,8 +3784,16 @@
         } catch (_) {}
       }
 
+      function persistReviewExposure(kind) {
+        const runner = pState.runner;
+        const slot = runner?.set?.slots?.[runner.set.current_idx];
+        if (!slot?.first_attempt_done && !slot?.completed) return Promise.resolve();
+        return persistAssist({ used_hint_or_example: true }, undefined, kind);
+      }
+
       function switchView(viewId) {
-        if (viewId !== "view-practice") attemptClock = null;
+        if (viewId !== "view-practice") pauseAttempt();
+        if (viewId !== "view-listen" && decision?.choice === "listening") endDecision(false);
         document.body.dataset.activeView = viewId;
         if (viewId !== "view-practice") {
           resetPracticeAudio();
@@ -3722,11 +3809,12 @@
         }
         closeGlossaryPopover();
         document.querySelectorAll(".view-section").forEach((s) => s.classList.toggle("active", s.id === viewId));
+        if (viewId === "view-practice") resumeAttempt();
         if (viewId === "view-sequence") {
           renderSequenceView();
           if ($("course-library").open) renderCourseLibrary();
         }
-        if (viewId === "view-listen") ensureListenLoaded();
+        if (viewId === "view-listen") return ensureListenLoaded();
         if (viewId === "view-tools") {
           if ($("more-progress")?.open) loadTutorDiff();
           if ($("more-curriculum")?.open) loadCurriculumMap();
@@ -3799,6 +3887,8 @@
       }
 
       function showHomeCard() {
+        finishAttempt();
+        if (decisionSet) endDecision(false);
         closeRunnerContext();
         if ($("practice-home-card").style.display === "none") $("ph-plan").open = false;
         $("practice-home-card").style.display = "block";
@@ -3964,7 +4054,20 @@
         practiceAudioEl.onerror = () => {
           if (practiceAudioEl.error) failed(practiceAudioEl.error);
         };
-        practiceAudioEl.play().catch(failed);
+        const clock = attemptClock;
+        const slot = pState.runner?.set?.slots?.[pState.runner.set.current_idx];
+        const postCheck = Boolean(slot?.first_attempt_done || slot?.completed || clock?.checked || pState.awaitingAdvance);
+        const reviewAsset = postCheck && (currentEx?.answer_audio?.url === asset.url ||
+          (!opts.auto && currentEx?.prompt_audio?.url === asset.url));
+        practiceAudioEl.play().then(() => {
+          if (reviewAsset) void persistReviewExposure("audio");
+          if (attempt === practiceAudioAttempt && clock && clock === attemptClock &&
+              !clock.checked && currentEx?.prompt_audio?.url === asset.url) {
+            tickAttempt();
+            clock.played = true;
+            if (!opts.auto) clock.replays = Math.min(100, clock.replays + 1);
+          }
+        }).catch(failed);
       }
 
       function replayCurrentPracticeAudio() {
@@ -4003,6 +4106,7 @@
           if (!res.ok) return;
           const data = await res.json();
           loginOverlay.classList.add("hidden");
+          retryObservations();
           pState.home = data;
           syncProfileControls(data);
           renderPracticeHome();
@@ -4040,6 +4144,42 @@
         return !queue.length || queue.some(item => item.kind !== "chat_focus");
       }
 
+      let decision = null;
+      let decisionSet = null;
+      function decisionStage(status) {
+        if (!decision || decision.status === status) return;
+        decision.status = status;
+        decision.revision++;
+        recordObservation(decision);
+      }
+      function startedDecision(setId = null) {
+        if (decisionSet && decisionSet !== setId) endDecision(false);
+        if (decision?.status === "selected") {
+          decisionSet = setId;
+          decisionStage("started");
+        }
+      }
+      function endDecision(completed) {
+        if (decision?.status === "started") decisionStage(completed ? "completed" : "abandoned");
+        decision = null;
+        decisionSet = null;
+      }
+      function offerDecision(next, surface) {
+        if (decision?.status === "started" || decision?.status === "selected") return;
+        if (decision?.surface === surface && decision.choice === next.choice &&
+            decision.skill_id === next.skill.id && decision.eligible === next.eligible) return;
+        decision = {kind:"decision", id:newObservationId(), revision:0, surface,
+          choice:next.choice, eligible:next.eligible, skill_id:next.skill.id};
+        decisionStage("offered");
+      }
+      function runDecision(next, surface) {
+        if (pState.inFlight) return;
+        if (decision?.status !== "offered") endDecision(false);
+        offerDecision(next, surface);
+        decisionStage("selected");
+        next.run();
+      }
+
       // Both surfaces use the same live set and the same start action.
       function nextPractice({afterRecall = false} = {}) {
         const h = pState.home;
@@ -4050,33 +4190,36 @@
         const slot = set?.slots[set.current_idx];
         const inRunner = $("practice-runner-card").style.display !== "none";
         const word = !inRunner && !slot?.current_draft && !slot?.completed && dueSpelling();
-        if (word) return {skill, choice:"word", title:"One word from memory", reason:"A quick spelling check before practice.",
+        const recallDue = h.learning_path?.recall_counts?.total_due ?? h.due_reviews_count ?? 0;
+        const warmup = !set && !afterRecall && recallDue > 0 && !warmupDone(h) && hasShortRecall(h);
+        const step = h.podcast_step;
+        const listening = !set && step?.drill && step.skill_id === skill.id && !h.all_skills_done &&
+            Number(localStorage.getItem("podcast:resumeAfter")) <= Date.now();
+        const eligible = (set ? 2 : 1) | (word ? 4 : 0) | (warmup ? 8 : 0) | (listening ? 16 : 0);
+        if (word) return {skill, eligible, choice:"word", title:"One word from memory", reason:"A quick spelling check before practice.",
           label:"Review word", run:() => reviewSpelling(word, continuePractice)};
-        if (set) return {skill, choice:"resume", title, reason:uiLang === "fr"
+        if (set) return {skill, eligible, choice:"resume", title, reason:uiLang === "fr"
           ? `Reprenez à la question ${set.current_idx + 1} sur ${set.slots.length}.`
           : `Pick up at question ${set.current_idx + 1} of ${set.slots.length}.`,
           label:uiT("resume_practice", "Resume practice"), run:continuePractice};
-        const recallDue = h.learning_path?.recall_counts?.total_due ?? h.due_reviews_count ?? 0;
-        if (!afterRecall && recallDue > 0 && !warmupDone(h) && hasShortRecall(h)) {
+        if (warmup) {
           const first = h.learning_path?.recall_queue?.find(item => item.kind !== "chat_focus");
           const topic = first?.kind === "practice_review" && first.skill_title;
-          return {skill, choice:"warmup", title: uiT("recall_warmup_title", "3-minute recall warm-up"),
+          return {skill, eligible, choice:"warmup", title: uiT("recall_warmup_title", "3-minute recall warm-up"),
             reason: topic ? (uiLang === "fr" ? `De mémoire : ${topic}` : `From memory: ${topic}`)
               : uiLang === "fr" ? "Retrouvez jusqu’à 5 réponses de mémoire avant de consulter les indices."
               : "Try up to 5 items from memory before using a hint.",
             label: uiT("start_recall_3min", "Start 3-min recall"),
             run: () => openRecallQueue(null, null, { opener: true })};
         }
-        const step = h.podcast_step;
-        if (step?.drill && step.skill_id === skill.id && !h.all_skills_done &&
-            Number(localStorage.getItem("podcast:resumeAfter")) <= Date.now()) {
+        if (listening) {
           const due = step.reason === "due";
-          return {skill, choice:"listening", podcast:true, title:due ? "Listen again from memory" : "Catch one word in conversation",
+          return {skill, eligible, choice:"listening", podcast:true, title:due ? "Listen again from memory" : "Catch one word in conversation",
             reason:due ? "A Québec clip is due for review. Try it without a hint."
               : "Word boundaries have been tricky. Listen for one missing word in a Québec podcast.",
             label:"Listen now", run:() => startPathDrill(step)};
         }
-        if (h.all_skills_done) return {skill, choice:"practice", title:"Make an appointment", reason:"Work around a schedule conflict.",
+        if (h.all_skills_done) return {skill, eligible, choice:"practice", title:"Make an appointment", reason:"Work around a schedule conflict.",
           label:"Start practice", run:continuePractice};
         const focus = needsReps(skill);
         const recurring = focus && h.recurring?.skill_id === skill.id && h.recurring.missed_sets >= 2;
@@ -4086,7 +4229,7 @@
           : focus ? (fr ? "Reprenez les difficultés de la dernière série sans indice." : "Try the tricky parts of your last set without hints.")
           : isSofadSkill(skill) && skill.title !== title ? skill.title
           : (fr ? "Dites votre réponse à voix haute avant de l’écrire." : "Say your answer aloud before you type it.");
-        return {skill, choice:"practice", title, reason, label:focus ? (fr ? "Pratique ciblée" : "Start focused practice")
+        return {skill, eligible, choice:"practice", title, reason, label:focus ? (fr ? "Pratique ciblée" : "Start focused practice")
           : (fr ? "Commencer" : "Start practice"), run:continuePractice};
       }
 
@@ -4128,6 +4271,7 @@
         const pct = Math.round(((h.mastered_count || 0) + (h.advanced_count || 0)) / Math.max(1, h.total_skills || 1) * 100);
         $("ph-progress-fill").style.width = `${pct}%`;
         const next = nextPractice();
+        if ($("practice-home-card").getClientRects().length && !$("recall-dialog").open) offerDecision(next, "home");
         $("ph-title").textContent = next.title;
         $("ph-sub").textContent = next.reason;
         $("btn-practice-continue").textContent = next.label;
@@ -4145,16 +4289,11 @@
         if (chat?.topics) $("ph-chat-progress").textContent = `From your questions: ${chat.recalled}/${chat.topics} recalled after a day · ${chat.due} due`;
         const dr = h.delayed_retention;
         const drEl = $("ph-delayed-label");
-        if (drEl && dr) {
-          drEl.style.display = dr.assessed_skills > 0 ? "inline-flex" : "none";
-          let drText = `Delayed recall: ${dr.succeeded_unaided_skills} / ${dr.assessed_skills} skills`;
-          if (dr.assessed_skills > 0 && dr.percentage != null) {
-            drText += ` (${dr.percentage}%)`;
-          }
-          if ((dr.uncertain_observations || 0) > 0) {
-            drText += ` · ${dr.uncertain_observations} uncertain`;
-          }
-          drEl.textContent = drText;
+        drEl.style.display = dr?.observations > 0 ? "inline-flex" : "none";
+        if (dr?.observations > 0) {
+          drEl.textContent = uiLang === "fr"
+            ? `${dr.recalled}/${dr.observations} sans aide après au moins 24 h`
+            : `${dr.recalled}/${dr.observations} recalled without help after at least 24h`;
         }
 
         const recallTotal = h.learning_path?.recall_counts?.total_due ?? h.due_reviews_count ?? 0;
@@ -4195,17 +4334,16 @@
         }
       }
 
-      async function startPractice(skillId, mode, familiar = null, repairId = null) {
+      async function startPractice(skillId, mode, familiar = null, repairId = null, resume = false) {
         if (pState.inFlight) return;
         const active = pState.runner || pState.home?.active_runner;
-        if (active?.set) {
+        if (resume && active?.set) {
+          skillId = ownerId(active);
+          mode = active.set.mode;
+          familiar = active.set.familiar_entry;
+        } else if (active?.set) {
           if (ownerId(active) === skillId && mode === "standard") {
-            switchView("view-practice");
-            if ($("practice-runner-card").style.display === "none") {
-              pState.runner = active;
-              renderRunner();
-            }
-            return;
+            return startPractice(skillId, active.set.mode, null, null, true);
           }
           const owner = pState.home.skills.find(s => s.id === ownerId(active));
           if (!confirm(`Replace your unfinished set on “${owner?.title || active.skill.title}”? Your submitted answers are saved, but you will lose your place.`)) return;
@@ -4226,7 +4364,7 @@
               mode: mode || "standard",
               familiar: fam,
               repair_id: repairId,
-              force_new: Boolean(skillId && mode && mode !== "standard"),
+              force_new: !resume && Boolean(skillId && mode && mode !== "standard"),
             }),
           });
           if (!res.ok) {
@@ -4371,17 +4509,85 @@
         return ordered;
       }
 
-      // Sample only uninterrupted first attempts. This is elapsed time,
-      // never a countdown or evidence used to determine the grade.
+      // Active time is an estimate: cap quiet gaps at 30 s, pause during
+      // requests and interruptions. Only counters leave the runner.
       let attemptClock = null;
+      function tickAttempt() {
+        const c = attemptClock;
+        if (!c || c.last == null) return;
+        const now = Math.round(performance.now());
+        const gap = Math.max(0, now - c.last);
+        c.last = now;
+        if (gap > 30000) c.interruptions++;
+        const ms = Math.min(30000, gap, 3600000 - c.active);
+        c.active += ms;
+        if (c.reading) c.feedback += ms;
+      }
+      function snapshotAttempt(status) {
+        const c = attemptClock;
+        if (!c || c.revision >= 1000) return;
+        recordObservation({id:c.id, revision:++c.revision, kind:"exercise", status,
+          skill_id:c.skill, exercise_id:c.exercise, decision_id:c.decision,
+          active_ms:c.active, feedback_ms:c.feedback, interruptions:Math.min(100,c.interruptions),
+          first_input_ms:c.input, assistance_ms:c.assistance, help_kind:c.helpKind,
+          repair_action:c.repair, repair_ms:c.repairMs, hide_ms:c.hideMs,
+          hint_ms:c.hint, revisions:c.edits, check_edits:c.checkEdits, replays:c.replays,
+          cue_arm:c.arm, cue_ms:c.cue});
+      }
+      // Relative to the initial check, excluding request time. Only the first
+      // response to the feedback matters, even if a retry later shows the key.
+      function observeRepair(action) {
+        const c = attemptClock;
+        if (!c?.checked) return;
+        tickAttempt();
+        c.repair ??= action;
+        c.repairMs ??= c.active - c.checkedAt;
+      }
+      function pauseAttempt() {
+        if (attemptClock?.last == null) return;
+        tickAttempt();
+        attemptClock.last = null;
+        attemptClock.interruptions++;
+        snapshotAttempt(attemptClock.checked ? "checked" : "open");
+      }
+      function resumeAttempt() {
+        if (attemptClock && attemptClock.last == null && !attemptClock.waiting &&
+            !document.hidden && !$("note-dialog").open && $("practice-runner-card").getClientRects().length) {
+          attemptClock.last = Math.round(performance.now());
+        }
+      }
+      function finishAttempt(completed = false) {
+        if (!attemptClock) return;
+        tickAttempt();
+        snapshotAttempt(attemptClock.checked ? (completed ? "completed" : "checked") : "abandoned");
+        attemptClock = null;
+      }
+      function observeEdit(e) {
+        const c = attemptClock;
+        if (!c || c.waiting || pState.awaitingAdvance) return;
+        tickAttempt();
+        c.reading = false;
+        if (!c.checked && e.target.value.trim()) c.input ??= c.active;
+        // Count a deletion run or replacement as one revision, not each letter.
+        const deleting = e.inputType?.startsWith("delete");
+        if ((deleting && !c.deleting) || e.inputType === "insertReplacementText" ||
+            (!deleting && !e.isComposing && c.length > 0 && e.target.value.length <= c.length)) {
+          c.edits = Math.min(500, c.edits + 1);
+        }
+        c.deleting = deleting;
+        c.length = e.target.value.length;
+      }
       document.addEventListener("visibilitychange", () => {
-        if (document.hidden) attemptClock = null;
+        if (document.hidden) pauseAttempt();
+        else resumeAttempt();
       });
+      window.addEventListener("pagehide", pauseAttempt);
+      window.addEventListener("pageshow", resumeAttempt);
 
       function renderRunner() {
-        attemptClock = null;
         const r = pState.runner;
         if (!r || !r.set || !r.exercise || !r.skill) return;
+        startedDecision(r.set.set_id);
         resetPracticeAudio();
         showRunnerCard();
         $("runner-options").open = false;
@@ -4390,6 +4596,8 @@
         pState.home.active_runner = r;
         const ex = r.exercise;
         const slot = set.slots[set.current_idx];
+        const key = `${set.set_id}:${slot.slot_id}:${ex.id}:${r.presentation_id || "legacy"}`;
+        if (attemptClock && attemptClock.key !== key) finishAttempt();
         $("btn-runner-context").hidden = hasListeningHint(r) && !slot.completed && ["test_out","delayed_review"].includes(set.mode);
         $("btn-runner-context").textContent = hasListeningHint(r)
           ? (slot.completed ? uiT("review_btn", "Review") : uiT("hint", "Hint"))
@@ -4432,7 +4640,7 @@
 
         renderLearnCard(sk, ex);
         const ref = workbookRef(r);
-        const firstPlural = ref?.sa === 1 && ref.page === 22 && !set.familiar_entry &&
+        const firstPlural = ref?.sa === 1 && ref.page === 22 && !set.familiar_entry && !slot.held_out &&
           ["standard","targeted"].includes(set.mode) && !slot.is_review && !slot.is_remediation &&
           !slot.is_requeued_error && !slot.first_attempt_done && !slot.current_draft &&
           !localStorage.getItem("guided:sa1:plural") && !sessionStorage.getItem("plural-skip:" + set.set_id);
@@ -4508,8 +4716,8 @@
               const showing = $("ex-cue-box").style.display !== "none";
               $("ex-cue-box").style.display = showing ? "none" : "block";
               transcriptBtn.textContent = showing ? uiT("show_transcript", "Show transcript") : uiT("hide_transcript", "Hide transcript");
-              if (!showing && !pState.awaitingAdvance) {
-                await persistAssist({ used_hint_or_example: true });
+              if (!showing) {
+                await persistAssist({ used_hint_or_example: true }, undefined, "transcript");
               }
               focusPracticeInput();
             };
@@ -4587,26 +4795,19 @@
         activeInputEl().readOnly = pState.awaitingAdvance;
         $("btn-ex-check").textContent = slot.completed ? uiT("next", "Next") : uiT("check", "Check");
         pState.awaitingSelfCheck = false;
+        if (!attemptClock && r.presentation_id && !slot.completed && !slot.first_attempt_done) {
+          attemptClock = {key, id:r.presentation_id, revision:0, skill:slot.skill_id || sk.id,
+            exercise:ex.id, decision:decisionSet === set.set_id ? decision.id : undefined,
+            active:0, feedback:0, edits:0, replays:0, length:savedDraft.length,
+            interruptions:savedDraft || anyAssisted(pState.assistance) || document.hidden ? 1 : 0,
+            remedial:slot.is_remediation || slot.is_requeued_error};
+          pState.cueReveal = false;
+          snapshotAttempt("open");
+        }
+        resumeAttempt();
+        textInp.oninput = areaInp.oninput = observeEdit;
         if (pState.autoPlayCorrect && ex.prompt_audio) {
           playPracticeAudio(ex.prompt_audio, $("btn-ex-listen"), { auto: true });
-        }
-        const obsKey = `${set.set_id}:${set.current_idx}:${slot.attempts_on_slot || 0}`;
-        if (pState.observationKey !== obsKey && !slot.completed) {
-          pState.observationKey = obsKey;
-          pState.observationId = newObservationId();
-          pState.revisions = 0;
-          pState.cueReveal = false;
-          pState.cueArm = localStorage.getItem("learning:cueStudy") === "1"
-            ? (parseInt(pState.observationId.slice(-1), 16) % 2 ? "pause" : "standard") : null;
-        }
-        const countEdit = () => {
-          if (pState.observationId && !pState.awaitingAdvance) pState.revisions = Math.min(500, pState.revisions + 1);
-        };
-        textInp.oninput = countEdit;
-        areaInp.oninput = countEdit;
-        if (!document.hidden && !slot.first_attempt_done && !slot.current_draft &&
-            !slot.is_remediation && !slot.is_requeued_error && !pState.usedHint) {
-          attemptClock = { start: performance.now() };
         }
         focusPracticeInput();
       }
@@ -4626,7 +4827,8 @@
           const res = await apiFetch("/api/practice/advance", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ dismiss_intro: true, set_id: pState.runner.set.set_id, slot_index: pState.runner.set.current_idx }),
+            body: JSON.stringify({ dismiss_intro: true, set_id: pState.runner.set.set_id,
+              presentation_id: pState.runner.presentation_id, slot_index: pState.runner.set.current_idx }),
           });
           if (!res.ok) return;
           pState.runner = await res.json();
@@ -4657,17 +4859,22 @@
         const reqId = `req_${Date.now()}_${++pState.reqCounter}`;
         const slotIdx = pState.runner.set.current_idx;
         const clock = attemptClock;
-        attemptClock = null;
-        const elapsedMs = clock ? Math.min(3600000, Math.round(performance.now() - clock.start)) : undefined;
+        tickAttempt();
+        const timed = clock && !clock.checked && !clock.interruptions && !clock.remedial;
+        if (clock) {
+          clock.waiting = true;
+          clock.last = null;
+        }
         try {
           const res = await apiFetch("/api/practice/check", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               response_text: val,
-              first_check_ms: elapsedMs,
-              first_hint_ms: clock?.hint,
-              observation_id: pState.observationId || undefined,
+              presentation_id: pState.runner.presentation_id,
+              first_check_ms: timed ? clock.active : undefined,
+              first_hint_ms: timed ? clock.hint : undefined,
+              prompt_played: Boolean(clock?.played),
               used_hint: pState.usedHint,
               self_check_passed: selfCheckPassed,
               request_id: reqId,
@@ -4689,17 +4896,20 @@
             $("btn-runner-context").textContent = data.grade.passed ? uiT("review_btn", "Review") : uiT("hint", "Hint");
           }
           scheduleSpelling(pState.runner, data.grade, pState.repair, val);
-          if (clock && pState.observationId) {
-            await recordObservation({
-              id: pState.observationId, kind: "exercise", status: "checked",
-              skill_id: pState.runner.skill?.id, exercise_id: pState.runner.exercise?.id,
-              active_ms: elapsedMs, hint_ms: clock.hint, revisions: pState.revisions || 0,
-              replays: pState.assistance.audio_replays || 0,
-              cue_arm: localStorage.getItem("learning:cueStudy") === "1" ? pState.cueArm : undefined,
-            });
+          if (clock && clock === attemptClock && data.update?.attempt_consumed !== false && !data.duplicate_ignored) {
+            if (clock.checked) observeRepair("retry");
+            clock.checkedAt ??= clock.active;
+            clock.checkEdits ??= clock.edits;
+            clock.checked = true;
+            clock.reading = true;
+            snapshotAttempt("checked");
           }
           await renderFeedback(data.grade, data.update);
         } finally {
+          if (clock && clock === attemptClock) {
+            clock.waiting = false;
+            resumeAttempt();
+          }
           pState.inFlight = false;
         }
       }
@@ -4739,6 +4949,7 @@
               || voices.find((v) => v.lang?.toLowerCase().startsWith("fr"));
             if (voice) utterance.voice = voice;
             synth.speak(utterance);
+            void persistReviewExposure("audio");
           });
           const sp = document.createElement("span");
           sp.className = "audio-tag";
@@ -4757,7 +4968,10 @@
         btn.id = "btn-answer-listen";
         btn.className = "audio-btn";
         btn.textContent = uiT("replay_audio", "Replay (Esc)");
-        btn.addEventListener("click", () => { playPracticeAudio(ansAudio, btn, { toggleIfPlaying: true }); focusPracticeInput(); });
+        btn.addEventListener("click", () => {
+          playPracticeAudio(ansAudio, btn, { toggleIfPlaying: true });
+          focusPracticeInput();
+        });
         const sp = document.createElement("span");
         sp.className = `audio-tag ${tag.cls}`;
         sp.textContent = `${tag.text} · ${ansAudio.speaker}`;
@@ -4885,6 +5099,7 @@
         check.textContent = "Check";
         let checked = false;
         const finish = () => {
+          endDecision(checked);
           dialog.close();
           resume();
         };
@@ -4910,6 +5125,8 @@
           check.focus();
         };
         dialog.showModal();
+        startedDecision();
+        dialog.oncancel = () => endDecision(checked);
         input.focus();
       }
 
@@ -5191,6 +5408,11 @@
             fb.append(check);
           }
           if ($("retry-memory")) $("retry-memory").onclick = () => {
+            if (attemptClock?.repair) {
+              tickAttempt();
+              attemptClock.hideMs ??= attemptClock.active - attemptClock.checkedAt;
+              attemptClock.reading = false;
+            }
             fb.style.display = "none";
             const input = activeInputEl();
             pState.spellingRetry = spelling?.word;
@@ -5210,6 +5432,7 @@
             if (pState.inFlight) return;
             pState.inFlight = true;
             try {
+              observeRepair("reveal");
               pState.diffRevealed = true;
               await renderFeedback(grade, update);
             } finally {
@@ -5229,6 +5452,11 @@
       async function advancePractice(revealAndSkip = false, deferRemaining = false) {
         if (!pState.runner || pState.inFlight) return;
         resetPracticeAudio();
+        tickAttempt();
+        if (attemptClock) {
+          attemptClock.waiting = true;
+          attemptClock.last = null;
+        }
         pState.inFlight = true;
         try {
           const res = await apiFetch("/api/practice/advance", {
@@ -5236,14 +5464,17 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               dismiss_intro: false,
-              set_id: pState.runner.set.set_id, slot_index: pState.runner.set.current_idx,
+              set_id: pState.runner.set.set_id, presentation_id: pState.runner.presentation_id,
+              slot_index: pState.runner.set.current_idx,
               reveal_and_skip: revealAndSkip,
               defer_remaining: deferRemaining,
             }),
           });
           if (!res.ok) return;
           const data = await res.json();
+          finishAttempt(true);
           if (data.finished) {
+            endDecision(!deferRemaining);
             if (pState.runner.set.mode === "delayed_review") finishWarmup();
             pState.awaitingAdvance = false;
             completedSkill = pState.home.skills.find(s => s.id === ownerId()) || pState.runner.skill;
@@ -5260,6 +5491,10 @@
             renderRunner();
           }
         } finally {
+          if (attemptClock?.waiting) {
+            attemptClock.waiting = false;
+            resumeAttempt();
+          }
           pState.inFlight = false;
         }
       }
@@ -5323,9 +5558,10 @@
           nextBtn.textContent = repair
             ? (uiLang === "fr" ? "Retravailler la difficulté" : "Practise the missed pattern")
             : `${uiT("next_step", "Next step")}: ${recommendation.label}`;
-          nextBtn.onclick = repair
-            ? () => startPractice(sum.skill_id, "targeted", false, repair)
-            : recommendation.run;
+          const next = repair ? {choice:"repair", skill:{id:sum.skill_id}, eligible:recommendation.eligible | 32,
+            run:() => startPractice(sum.skill_id, "targeted", false, repair)} : recommendation;
+          offerDecision(next, "summary");
+          nextBtn.onclick = () => runDecision(next, "summary");
         }
         $("btn-sum-own-sentence").onclick = openOwnSentenceDialog;
         $("btn-sum-more-reps").onclick = () => startPractice(sum.skill_id, "more_reps");
@@ -5454,6 +5690,7 @@
           box.querySelector("[data-guided-note]").onclick = openFeedbackDialog;
           $("learn-default").hidden = true;
           box.hidden = false;
+          await recordVisibleReading(box, lesson);
           return;
         }
         box.innerHTML = `<h2 lang="fr">${escapeHtml(lesson.title)}</h2>
@@ -5467,6 +5704,7 @@
         })) return next();
         $("learn-default").hidden = true;
         box.hidden = false;
+        recordVisibleReading(box, lesson);
         start.className = "btn link";
         start.textContent = "Go straight to practice";
         if (document.activeElement === start) box.querySelector(".recall-pair button").focus({preventScroll:true});
@@ -5940,6 +6178,7 @@
       let recallState = {
         items: [], idx: 0, results: [], startedAt: 0, maxMs: null,
         opener: false, onlyCustom: false, title: "", totalDue: 0, remainingDue: 0,
+        generation: 0, encounter_id: null,
       };
 
       function recallItemFromProgress(recall, fallback = {}) {
@@ -5965,7 +6204,13 @@
         recallState.results.push({ kind, unaided: Boolean(unaided) });
       }
 
+      function invalidateRecallPresentation() {
+        recallState.generation++;
+        recallState.encounter_id = null;
+      }
+
       function closeRecall(reloadHome = true) {
+        invalidateRecallPresentation();
         const dialog = $("recall-dialog");
         if (dialog.open) dialog.close();
         if (reloadHome) loadPracticeHome();
@@ -5973,6 +6218,7 @@
 
       function showRecallSummary() {
         const state = recallState;
+        if (state.opener) endDecision(state.results.length > 0);
         const results = state.results;
         const answered = results.length;
         if (state.opener && answered) finishWarmup();
@@ -5996,22 +6242,26 @@
             <button type="button" id="recall-done" class="btn${state.opener && !state.onlyCustom ? "" : " primary"}">${escapeHtml(uiT("done", "Done"))}</button>
           </div>`;
         const cont = $("recall-continue-practice");
-        if (cont) cont.onclick = () => { closeRecall(false); next.run(); };
+        if (cont) {
+          offerDecision(next, "handoff");
+          cont.onclick = () => { closeRecall(false); runDecision(next, "handoff"); };
+        }
         $("recall-done").onclick = () => closeRecall(true);
       }
 
       async function openReadingById(id) {
         await loadReadings();
-        immState.sub = "reader";
-        switchView("view-listen");
-        await selectListenSubtab("reader");
         const list = lessonPages(immState.readings);
         const base = String(id || "").split(":")[0];
         const target = list.find((r) => r.id === id || r.id === base || String(r.id).startsWith(base + ":")) || list[0];
-        if (target) {
-          $("reader-sa-select").value = "ALL";
-          $("reader-kind-select").value = "ALL";
-          renderLesson($("reader-list"), list, target);
+        immState.lessonSkill = null;
+        immState.nextUnread = false;
+        immState.sub = "reader";
+        $("reader-sa-select").value = "ALL";
+        $("reader-kind-select").value = "ALL";
+        if (target) sessionStorage.setItem("lesson:last", target.id);
+        await switchView("view-listen");
+        if (target && immState.sub === "reader" && $("view-listen").classList.contains("active")) {
           $("reader-list").scrollIntoView({ block: "start" });
         }
       }
@@ -6045,14 +6295,14 @@
         if (!immState.podcasts.length) immState.podcasts = await fetchImmersionData("podcast").catch(() => []);
         if (!immState.podcasts.some((c) => c.id === clip.id)) immState.podcasts.unshift(clip);
         immState.sub = "podcasts";
-        switchView("view-listen");
-        await selectListenSubtab("podcasts");
+        await switchView("view-listen");
         immState.activeClip = immState.podcasts.find((c) => c.id === clip.id) || clip;
         renderImmersionAudioPane();
         $("imm-player")?.scrollIntoView({ block: "start" });
       }
 
       function startContextualSpeaking(stop) {
+        immState.sub = "speak";
         speakCustomPrompt = stop.prompt || "";
         speakContext = {
           content_type: "speaking_prompt",
@@ -6060,12 +6310,14 @@
           objective_id: stop.objective_id || null,
           skill_id: stop.skill_id || null,
         };
-        switchView("view-listen");
-        selectListenSubtab("speak").then(() => renderSpeakPrompt());
+        switchView("view-listen").then(() => renderSpeakPrompt());
       }
 
-      function renderRecallCurrent() {
+      async function renderRecallCurrent() {
         const state = recallState;
+        const generation = ++state.generation;
+        state.encounter_id = null;
+        const isCurrent = () => state === recallState && generation === state.generation && $("recall-dialog").open;
         if (state.idx >= state.items.length || recallHasExpired(state)) {
           state.remainingDue = Math.max(0, (state.totalDue || state.items.length) - state.idx);
           showRecallSummary();
@@ -6078,18 +6330,45 @@
           : uiT("recall_heading", "Recall an earlier lesson"));
         $("recall-heading").textContent = `${baseTitle} · ${state.idx + 1}/${state.items.length}`;
         const advanceRecall = () => {
+          state.generation++;
+          state.encounter_id = null;
           state.idx += 1;
           if (state.idx >= state.items.length || recallHasExpired(state)) {
             state.remainingDue = Math.max(0, (state.totalDue || state.items.length) - state.idx);
             showRecallSummary();
           } else {
-            renderRecallCurrent();
+            void renderRecallCurrent();
           }
         };
         const metaLine = state.opener
           ? `<div class="lesson-note" id="recall-session-meta">${escapeHtml(uiT("recall_opener_meta", "About 3 min · 5 items max"))}</div>`
           : "";
         if (item.kind === "content_recall") {
+          body.innerHTML = `${metaLine}<div class="lesson-note" role="status">Loading…</div>
+            <button id="recall-skip" class="btn link" type="button">${escapeHtml(uiT("next", "Next"))}</button>`;
+          $("recall-skip").onclick = advanceRecall;
+          let presentation;
+          try {
+            const res = await apiFetch("/api/recall/content/present", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ exercise_id: item.exercise_id }),
+            });
+            if (!isCurrent() || state.items[state.idx] !== item) return;
+            if (!res.ok) throw new Error();
+            presentation = await res.json();
+          } catch (_) {
+            if (isCurrent() && state.items[state.idx] === item) {
+              body.innerHTML = `${metaLine}<div class="lesson-note" role="status">${escapeHtml(uiT("could_not_save_retry", "Couldn’t save your answer. Retry."))}</div>`;
+            }
+            return;
+          }
+          if (!isCurrent() || state.items[state.idx] !== item) return;
+          Object.assign(item, presentation.recall || {}, {
+            encounter_id: presentation.encounter_id,
+            presented_at: presentation.presented_at,
+          });
+          state.encounter_id = item.encounter_id;
           body.innerHTML = `${metaLine}<div class="lesson-note">${escapeHtml(item.source_type || "content")} · ${escapeHtml(item.source_ref || "")}</div>
             <p style="font-weight:700;margin:0.4rem 0 0.25rem;">${escapeHtml(item.title || uiT("recall_from_memory", "Recall from memory"))}</p>
             <p lang="fr" style="font-size:1.05rem;margin:0.45rem 0;">${escapeHtml(item.before || "")}<span class="blank-pill">___</span>${escapeHtml(item.after || "")}</p>
@@ -6119,13 +6398,16 @@
               const res = await apiFetch("/api/recall/content/check", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ exercise_id: item.exercise_id, response_text: text, used_hint: usedHint }),
+                body: JSON.stringify({ exercise_id: item.exercise_id, response_text: text, used_hint: usedHint,
+                  encounter_id: item.encounter_id }),
               });
+              if (!isCurrent() || state.items[state.idx] !== item || !input.isConnected) return;
               if (!res.ok) {
                 $("recall-result").textContent = uiT("could_not_save_retry", "Couldn’t save your answer. Retry.");
                 return;
               }
               const data = await res.json();
+              if (!isCurrent() || state.items[state.idx] !== item || !input.isConnected) return;
               const ok = data.grade?.passed;
               recordRecallResult("content", ok && !usedHint);
               $("recall-result").innerHTML = `<div style="font-weight:700;">${ok ? escapeHtml(uiT("correct_exclaim", "Correct!")) : escapeHtml(uiT("not_quite", "Not quite."))} <strong lang="fr">${escapeHtml(data.target_word || "")}</strong></div>
@@ -6154,6 +6436,7 @@
             </div>`;
           const card = body.querySelector(".comprehension-q");
           if (card) wireComprehensionCard(card, item.clip_id, item, {
+            isCurrent,
             onGraded: (data) => {
               recordRecallResult("comprehension", false);
               advanceRecall();
@@ -6272,20 +6555,32 @@
           title: opts.title || "",
           totalDue: opts.onlyCustom ? 1 : totalDue,
           remainingDue,
+          generation: 0,
+          encounter_id: null,
         };
         if (!$("recall-dialog").open) $("recall-dialog").showModal();
-        renderRecallCurrent();
+        if (opts.opener) startedDecision();
+        void renderRecallCurrent();
       }
 
-      $("recall-close").onclick = () => $("recall-dialog").close();
-      $("recall-dialog").addEventListener("close", () => { $("recall-body").replaceChildren(); });
+      $("recall-close").onclick = () => {
+        invalidateRecallPresentation();
+        $("recall-dialog").close();
+      };
+      $("recall-dialog").addEventListener("close", () => {
+        invalidateRecallPresentation();
+        if (decision?.choice === "warmup" && decision.status === "started") endDecision(false);
+        $("recall-body").replaceChildren();
+      });
 
       function renderSequenceView() {
         const h = pState.home;
         if (!h) return;
         syncProfileControls(h);
         if (!h.skills?.length) return;
-        const {skill:current, title, reason, label} = nextPractice();
+        const recommendation = nextPractice();
+        const {skill:current, title, reason, label} = recommendation;
+        if ($("view-sequence").classList.contains("active")) offerDecision(recommendation, "path");
         $("path-title").textContent = title;
         $("path-reason").textContent = reason;
         $("path-continue").textContent = label;
@@ -6319,7 +6614,7 @@
 
       $("path-continue").onclick = () => {
         switchView("view-practice");
-        if ($("practice-runner-card").style.display === "none") $("btn-practice-continue").click();
+        if ($("practice-runner-card").style.display === "none") runDecision(nextPractice(), "path");
       };
       $("course-library").ontoggle = () => {
         if ($("course-library").open) renderCourseLibrary();
@@ -6432,17 +6727,14 @@
 
       // Wire Practice Home & Runner buttons
       $("btn-practice-continue").addEventListener("click", () => {
-        const next = nextPractice();
-        void recordObservation({ id: newObservationId(), kind: "decision", status: "selected",
-          choice: next.choice || "practice", skill_id: next.skill?.id });
-        next.run();
+        runDecision(nextPractice(), "home");
       });
 
       function continuePractice() {
         pState.stayedOnHome = false;
         if (pState.home?.active_runner) {
-          pState.runner = pState.home.active_runner;
-          renderRunner();
+          const active = pState.home.active_runner;
+          startPractice(ownerId(active), active.set.mode, null, null, true);
         } else if (pState.home?.all_skills_done) {
           if (!warmupDone(pState.home) && hasShortRecall(pState.home) &&
               (pState.home.learning_path?.recall_counts?.total_due ?? pState.home.due_reviews_count ?? 0) > 0) {
@@ -6469,6 +6761,7 @@
       });
 
       $("btn-runner-back").addEventListener("click", async () => {
+        finishAttempt();
         resetPracticeAudio();
         pState.stayedOnHome = true;
         const inp = activeInputEl();
@@ -6484,12 +6777,14 @@
         const opening = lc.style.display === "none";
         lc.style.display = opening ? "block" : "none";
         if (opening && $("runner-exercise-stage").style.display !== "none") {
-          await persistAssist({ used_hint_or_example: true });
+          await persistAssist({ used_hint_or_example: true }, undefined, "lesson");
         }
       });
-      $("btn-runner-source").addEventListener("click", () => {
+      $("btn-runner-source").addEventListener("click", async () => {
         const d = $("runner-source-drawer");
-        d.style.display = d.style.display === "none" ? "block" : "none";
+        const opening = d.style.display === "none";
+        d.style.display = opening ? "block" : "none";
+        if (opening) await persistAssist({used_hint_or_example:true}, activeInputEl()?.value, "lesson");
       });
       $("btn-runner-testout").addEventListener("click", () => {
         if (ownerId()) startPractice(ownerId(), "test_out", true);
@@ -6514,14 +6809,20 @@
         const box = $("ex-hint-box");
         const show = box.style.display === "none";
         const input = activeInputEl();
-        if (show && localStorage.getItem("learning:cueStudy") === "1" &&
-            pState.cueArm === "pause" && !pState.cueReveal) {
+        if (show && attemptClock && !attemptClock.checked && !attemptClock.remedial &&
+            !anyAssisted(pState.assistance) && !attemptClock.arm && localStorage.getItem("learning:cueStudy") === "1") {
+          tickAttempt();
+          attemptClock.cue = attemptClock.active;
+          attemptClock.arm = cueArm(attemptClock.id);
+          snapshotAttempt("open");
+        }
+        if (show && attemptClock?.arm === "pause" && !attemptClock.checked && !pState.cueReveal) {
           box.innerHTML = `<span>${uiLang === "fr" ? "Essayez encore de mémoire." : "Try once more from memory."}</span>
             <button type="button" id="btn-reveal-clue" class="btn link">${uiLang === "fr" ? "Afficher l’indice" : "Show clue"}</button>`;
           box.style.display = "block";
           $("btn-reveal-clue").onclick = () => {
             pState.cueReveal = true;
-            box.textContent = hint;
+            box.textContent = exerciseHintText(pState.runner?.exercise);
             persistAssist({ used_hint_or_example: true }, input.value);
             focusPracticeInput();
           };
@@ -6541,6 +6842,7 @@
         if (!pState.diffRevealed && pState.lastGrade) {
           pState.inFlight = true;
           try {
+            observeRepair("reveal");
             pState.diffRevealed = true;
             await renderFeedback(pState.lastGrade, pState.lastUpdate);
           } finally {
@@ -6592,6 +6894,7 @@
               practice_later: practiceLater,
               adapt: $("chat-adapt").checked,
               set_id: pState.runner.set.set_id,
+              presentation_id: pState.runner.presentation_id,
               current_draft: draft,
               history: pState.chatHistory.slice(-6),
             }),
@@ -6612,6 +6915,7 @@
             pState.runner.set = data.set;
             $("runner-step-label").textContent = `${slotIdx+1} / ${data.set.slots.length}`;
           }
+          if (data.helped || data.used_chat_target_reveal) observeHelp("chat");
           if (data.helped) {
             pState.assistance.used_hint_or_example = true;
             updateAssistBadge();
@@ -7151,7 +7455,11 @@
               : base;
           }
           if ($("ex-hint-box")?.style.display !== "none" && ex) {
-            $("ex-hint-box").textContent = exerciseHintText(ex);
+            const reveal = $("btn-reveal-clue");
+            if (reveal) {
+              reveal.previousElementSibling.textContent = uiLang === "fr" ? "Essayez encore de mémoire." : "Try once more from memory.";
+              reveal.textContent = uiLang === "fr" ? "Afficher l’indice" : "Show clue";
+            } else $("ex-hint-box").textContent = exerciseHintText(ex);
           }
           const ti = $("ex-text-input"), ta = $("ex-textarea-input");
           if (ti) ti.placeholder = uiT("type_answer_placeholder", "Type your French answer…");
@@ -7394,7 +7702,7 @@
             normTokenSimple(a).split(/\s+/).includes(nw)
           );
           if (accHit) {
-            await persistAssist({ used_hint_or_example: true });
+            await persistAssist({ used_hint_or_example: true }, undefined, "glossary");
           }
         }
 
@@ -7499,6 +7807,7 @@
         readings: [],
         activeClip: null,
         looping: false,
+        sourceRead: null,
       };
 
       async function fetchImmersionData(kind) {
@@ -7615,6 +7924,7 @@
         if (compBtn) compBtn.disabled = !c;
         if (recalledBtn) recalledBtn.disabled = !c;
         if (compBox) {
+          invalidateComprehensionQuestions(compBox);
           compBox.hidden = true;
           compBox.replaceChildren();
         }
@@ -7632,6 +7942,7 @@
           recalledBtn.disabled = true;
           const statusEl = $("imm-save-status");
           statusEl.textContent = uiT("saving", "Saving…");
+          if (immState.sourceRead?.clipId === c.id) await immState.sourceRead.promise;
           const result = await setContentProgress({
             content_type: "podcast_clip",
             content_id: c.id,
@@ -7656,6 +7967,7 @@
         $("btn-imm-next").hidden = filtered.length < 2;
         if (el.dataset.clipId !== c.id) {
           el.pause();
+          immState.sourceRead = null;
           el.dataset.clipId = c.id;
           el.src = c.audio_url;
           el.loop = immState.looping;
@@ -7713,9 +8025,8 @@
 
       function recordLessonHelp(episode) {
         const runner = pState.runner;
-        if (isSofadSkill(runner?.skill) && runner.skill.episode === episode &&
-            runner.set.intro_dismissed && !pState.awaitingAdvance && !pState.assistance.used_hint_or_example) {
-          persistAssist({used_hint_or_example:true}, activeInputEl()?.value);
+        if (isSofadSkill(runner?.skill) && runner.skill.episode === episode && runner.set.intro_dismissed) {
+          persistAssist({used_hint_or_example:true}, activeInputEl()?.value, "lesson");
         }
       }
 
@@ -7868,13 +8179,35 @@
         return true;
       }
 
+      function recordVisibleReading(box, reading, generation = null) {
+        const id = String(reading?.id || "").split(":")[0];
+        const text = box?.querySelector(".reading-body");
+        const paper = box?.querySelector(".page-paper");
+        const image = paper?.querySelector("img");
+        const textVisible = text && !text.hidden && text.getClientRects().length;
+        const paperVisible = paper && !paper.hidden && image?.complete && image.naturalWidth > 0 && image.getClientRects().length;
+        const surface = textVisible ? text : paperVisible ? paper : null;
+        if (!id || !surface?.isConnected) return Promise.resolve(null);
+        if (generation !== null) {
+          const article = surface.closest("article");
+          if (article?.dataset.readingGeneration !== String(generation) || article.dataset.readingId !== id) {
+            return Promise.resolve(null);
+          }
+        }
+        return recordSourceRead("reading", id);
+      }
+
       function renderLesson(box, list, r) {
         closeGlossaryPopover();
         box.querySelectorAll("audio").forEach(el => el.pause());
         const inline = box.id === "runner-context-drawer";
+        const generation = String(Number(box.dataset.readingGeneration || 0) + 1);
+        const readingId = String(r?.id || "").split(":")[0];
+        box.dataset.readingGeneration = generation;
+        let sourceRead = Promise.resolve(null);
         if (list.length === 0) {
           box.innerHTML = `<div class="card" style="font-size:0.86rem;color:var(--muted);">No textbook or magazine readings loaded for this filter yet.</div>`;
-          return;
+          return sourceRead;
         }
         const index = list.indexOf(r);
         const skills = lessonSkills(r);
@@ -7883,7 +8216,7 @@
         sessionStorage.setItem("lesson:last", r.id);
         if (owner && r.episode) sessionStorage.setItem("lesson:" + owner.id, r.id);
         const source = r.page ? `SOFAD CXN-2 · Magazine p. ${r.page}` : r.source_ref;
-        box.innerHTML = `<article class="${inline ? "" : "reading-card"}">
+        box.innerHTML = `<article class="${inline ? "" : "reading-card"}" data-reading-id="${escapeHtml(readingId)}" data-reading-generation="${generation}">
           <div class="lesson-nav">
             <button class="btn prev" aria-label="Previous reading" ${index ? "" : "disabled"}>←</button>
             <select class="field" aria-label="Reading"></select>
@@ -7940,6 +8273,7 @@
               const mark = action(reviewed(r) ? "✓ Reviewed" : "Mark reviewed", async () => {
                 mark.disabled = true;
                 try {
+                  await sourceRead;
                   await toggleReadingReviewed(r, sk);
                   mark.textContent = reviewed(r) ? "✓ Reviewed" : "Mark reviewed";
                   update();
@@ -7969,7 +8303,10 @@
             paper.hidden = !show;
             text.hidden = show;
             toggle.textContent = show ? "Read text" : "Original page";
-            if (!show || paper.childElementCount) return;
+            if (!show || paper.childElementCount) {
+              sourceRead = recordVisibleReading(box, r, generation);
+              return;
+            }
             const img = new Image();
             img.alt = source;
             paper.replaceChildren(img);
@@ -7980,17 +8317,26 @@
               try {
                 img.src = url;
                 await img.decode();
+                img.onclick = () => img.classList.toggle("zoomed");
+                if (paper.hidden) return;
+                sourceRead = recordVisibleReading(box, r, generation);
               } finally { URL.revokeObjectURL(url); }
-              img.onclick = () => img.classList.toggle("zoomed");
             } catch {
+              if (paper.hidden) {
+                paper.replaceChildren();
+                return;
+              }
               paper.hidden = true;
               paper.replaceChildren();
               text.hidden = false;
+              sourceRead = recordVisibleReading(box, r, generation);
               toggle.textContent = "Retry original page";
             }
           }, false, ".tools");
           if (r.page !== 1 || !r.body_fr.includes("\n- ")) toggle.click();
         }
+        sourceRead = recordVisibleReading(box, r, generation);
+        return sourceRead;
       }
 
       async function renderListenPhrases() {
@@ -8002,7 +8348,9 @@
 
       function leaveListenPane() {
         closeGlossaryPopover();
+        invalidateComprehensionQuestions($("imm-comprehension"));
         if (immState.sub === "pod-drill") {
+          invalidateComprehensionQuestions($("pdrill-comprehension"));
           pDrillState.generation++;
           pDrillState.path = null;
           setDrillRange(null, false);
@@ -8085,9 +8433,16 @@
       }
       async function playImmersion() {
         $("imm-error").textContent = "";
+        const clip = immState.activeClip;
         if (immAudio.error) immAudio.load();
-        try { await immAudio.play(); }
-        catch (error) {
+        try {
+          await immAudio.play();
+          if (clip?.id) {
+            const promise = recordSourceRead("podcast_clip", clip.id);
+            immState.sourceRead = { clipId: clip.id, promise };
+            await promise;
+          }
+        } catch (error) {
           if (error.name !== "AbortError") $("imm-error").textContent = "Couldn’t play this clip. Try again.";
         }
       }
@@ -8110,6 +8465,11 @@
         box.hidden = !box.hidden;
         $("btn-imm-toggle-tr").setAttribute("aria-expanded", String(!box.hidden));
         $("btn-imm-toggle-tr").textContent = box.hidden ? "Show transcript" : "Hide transcript";
+        const clip = immState.activeClip;
+        if (!box.hidden && box.getClientRects().length && clip?.id) {
+          const promise = recordSourceRead("podcast_clip", clip.id);
+          immState.sourceRead = { clipId: clip.id, promise };
+        }
       });
       $("btn-imm-next").addEventListener("click", () => {
         const list = immState.sub === "sofad-audio" ? immState.sofadAudio : immState.podcasts;
@@ -8151,7 +8511,7 @@
 
       function returnToPractice() {
         switchView("view-practice");
-        nextPractice().run();
+        runDecision(nextPractice(), "handoff");
       }
 
       function openPodcastDrill() {
@@ -8160,19 +8520,20 @@
       }
       $("btn-home-pod-drill").addEventListener("click", openPodcastDrill);
       $("btn-home-pod-open").addEventListener("click", async () => {
-        switchView("view-listen");
-        await selectListenSubtab("podcasts");
+        immState.sub = "podcasts";
+        await switchView("view-listen");
       });
       $("btn-home-open-reader").addEventListener("click", async () => {
-        switchView("view-listen");
-        await selectListenSubtab("reader");
+        immState.sub = "reader";
+        await switchView("view-listen");
       });
       $("btn-home-open-phrases").addEventListener("click", async () => {
-        switchView("view-listen");
-        await selectListenSubtab("phrases");
+        immState.sub = "phrases";
+        await switchView("view-listen");
       });
       $("btn-sum-podcast").addEventListener("click", openPodcastDrill);
       $("btn-sum-speak").addEventListener("click", async () => {
+        immState.sub = "speak";
         const sk = completedSkill;
         if (sk) {
           speakCustomPrompt = `Parle pendant 60 secondes sur le thème « ${sk.title} » (${sk.one_sentence_rule}).`;
@@ -8183,12 +8544,18 @@
             skill_id: sk.id,
           };
         }
-        switchView("view-listen");
-        await selectListenSubtab("speak");
+        await switchView("view-listen");
       });
 
       // --- Podcast comprehension questions (AI-grounded draft + self-check) ---
       const comprehensionCache = new Map();
+      const comprehensionRequests = new WeakMap();
+      function invalidateComprehensionQuestions(box) {
+        if (box) comprehensionRequests.set(box, null);
+      }
+      function comprehensionRequestIsCurrent(box, request) {
+        return box.isConnected && comprehensionRequests.get(box) === request;
+      }
 
       function comprehensionQuestionHtml(q, idx, opts = {}) {
         const kind = ({ main_idea: "Main idea", detail: "Detail", inference: "Inference" })[q.kind] || "Question";
@@ -8225,18 +8592,23 @@
         const status = card.querySelector(".comp-status");
         if (!reveal || !key || !grades.length) return;
         const questionId = question?.question_id || question?.id;
+        const isCurrent = () => card.isConnected && (!opts.isCurrent || opts.isCurrent());
         let usedReveal = false;
+        let sourceRead = Promise.resolve(null);
         reveal.onclick = () => {
           usedReveal = true;
           key.hidden = false;
           reveal.hidden = true;
           grades.forEach((btn) => { btn.hidden = false; });
+          if (key.getClientRects().length) sourceRead = recordSourceRead("podcast_clip", clipId);
         };
         grades.forEach((btn) => {
           btn.onclick = async () => {
-            if (btn.disabled || !questionId || !clipId) return;
+            if (btn.disabled || !questionId || !clipId || !isCurrent()) return;
             grades.forEach((b) => { b.disabled = true; });
             try {
+              await sourceRead;
+              if (!isCurrent()) return;
               const res = await apiFetch("/api/podcasts/comprehension/review", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -8250,11 +8622,13 @@
               });
               if (!res.ok) throw new Error();
               const data = await res.json();
+              if (!isCurrent()) return;
               const when = data.next_review_at ? fmtRecallDate(data.next_review_at) : "";
               status.textContent = when ? `Saved · next recall ${when}` : "Saved";
               if (opts.onGraded) opts.onGraded(data);
               else loadPracticeHome();
             } catch (_) {
+              if (!isCurrent()) return;
               grades.forEach((b) => { b.disabled = false; });
               status.textContent = "Couldn’t save your self-check. Try again.";
             }
@@ -8282,6 +8656,8 @@
 
       async function loadComprehensionQuestions(clipId, box) {
         if (!clipId || !box) return;
+        const request = { clipId };
+        comprehensionRequests.set(box, request);
         box.hidden = false;
         if (comprehensionCache.has(clipId)) {
           renderComprehensionData(box, comprehensionCache.get(clipId));
@@ -8297,16 +8673,16 @@
           if (!res.ok) throw new Error();
           const data = await res.json();
           comprehensionCache.set(clipId, data);
-          if (box.isConnected) renderComprehensionData(box, data);
+          if (comprehensionRequestIsCurrent(box, request)) renderComprehensionData(box, data);
         } catch (_) {
-          if (box.isConnected) {
+          if (comprehensionRequestIsCurrent(box, request)) {
             box.innerHTML = `<div class="lesson-note">Compréhension indisponible pour le moment.</div>`;
           }
         }
       }
 
       // --- Active Podcast Listening Drill Controller ---
-      const pDrillState = { current: null, seen: [], checked: false, rate: 1.0, inFlight: false, generation: 0, chatUsed: false };
+      const pDrillState = { current: null, seen: [], checked: false, rate: 1.0, inFlight: null, generation: 0, chatUsed: false, feed: null };
 
       // Snapshot the item at open time. Keep signed URLs, drafts and recordings out of notes.
       function noteContext() {
@@ -8426,6 +8802,7 @@
       $("note-attach").onclick = () => $("note-file").click();
       $("note-file").onchange = e => attachScreenshot(e.target.files[0]);
       noteDialog.addEventListener("close", () => {
+        resumeAttempt();
         saveFeedbackDraft();
         clearScreenshot();
       });
@@ -8456,7 +8833,7 @@
           $("note-text").value = draft.text;
           if (draft.category) $("note-category").value = draft.category;
         }
-        attemptClock = null;
+        pauseAttempt();
         noteDialog.showModal();
       }
       document.querySelectorAll("[data-note]").forEach(btn => btn.onclick = openFeedbackDialog);
@@ -8729,6 +9106,14 @@
       async function loadNextPodcastDrill() {
         closeGlossaryPopover();
         const generation = ++pDrillState.generation;
+        pDrillState.inFlight = null;
+        $("btn-pdrill-next").disabled = false;
+        const path = pDrillState.path;
+        const clipId = path?.drill?.clip_id || path?.clip_id;
+        const selection = path ? { clip_id: clipId, path_skill: path?.skill_id } : {
+          exclude: pDrillState.seen.slice(-25),
+          ...(pDrillState.feed ? { feed: pDrillState.feed } : {}),
+        };
         setDrillRange(null, false);
         pDrillState.blank = null;
         $("btn-pdrill-blank").hidden = true;
@@ -8743,35 +9128,50 @@
         pDrillState.checked = false;
         pDrillState.chatUsed = false;
         $("pdrill-feedback").style.display = "none";
+        invalidateComprehensionQuestions($("pdrill-comprehension"));
         $("pdrill-comprehension").hidden = true;
         $("pdrill-comprehension").replaceChildren();
         $("pdrill-hint-box").style.display = "none";
         $("btn-pdrill-hint").hidden = false;
         $("btn-pdrill-hint").textContent = "Hint";
         $("btn-pdrill-next").hidden = false;
-        $("btn-pdrill-next").textContent = pDrillState.path ? "Skip to practice" : "Next clip →";
+        $("btn-pdrill-next").textContent = path ? "Skip to practice" : "Next clip →";
         pDrillState.hints = 0;
         $("pdrill-input").readOnly = false;
         $("pdrill-input").value = "";
         $("btn-pdrill-check").textContent = "Check";
-        let data = pDrillState.path;
-        if (!data) {
-          const ex = pDrillState.seen.slice(-25).join(",");
-          const res = await apiFetch(`/api/podcasts/drill${ex ? `?exclude=${encodeURIComponent(ex)}` : ""}`).catch(() => null);
-          if (!res?.ok) {
-            if (generation === pDrillState.generation) $("pdrill-title").textContent = "Couldn’t load clip.";
-            return;
-          }
+        if (path && !clipId) {
+          $("pdrill-title").textContent = "Couldn’t load clip.";
+          return;
+        }
+        let data;
+        try {
+          const res = await apiFetch("/api/podcasts/drill/present", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(selection),
+          });
+          if (generation !== pDrillState.generation) return;
+          if (!res.ok) throw new Error();
           data = await res.json();
+        } catch (_) {
+          if (generation === pDrillState.generation) $("pdrill-title").textContent = "Couldn’t load clip.";
+          return;
         }
         if (generation !== pDrillState.generation) return;
-        pDrillState.current = data.drill || null;
+        pDrillState.current = data.drill ? {
+          ...data.drill,
+          encounter_id: data.encounter_id,
+          presented_at: data.presented_at,
+        } : null;
         if (!pDrillState.current) {
           $("pdrill-title").textContent = "No podcast clips available for drilling yet.";
           $("pdrill-sentence").textContent = "";
           return;
         }
         const d = pDrillState.current;
+        if (!path) pDrillState.feed = d.feed_name || d.source_title || pDrillState.feed;
+        if (path) startedDecision();
         $("pdrill-eyebrow").textContent = d.feed_name?.trim().toLowerCase() === d.source_title?.trim().toLowerCase() ? "" : d.feed_name;
         $("pdrill-title").textContent = d.source_title;
         $("pdrill-meta").textContent = `${Math.round(d.wpm || 0)} WPM`;
@@ -8789,7 +9189,8 @@
       }
 
       async function checkPodcastDrill() {
-        if (pDrillState.inFlight || !pDrillState.current) return;
+        const generation = pDrillState.generation;
+        if (pDrillState.inFlight === generation || !pDrillState.current) return;
         if (pDrillState.checked) {
           if (pDrillState.path) return returnToPractice();
           pDrillState.seen.push(pDrillState.current.clip_id);
@@ -8798,14 +9199,14 @@
         }
         const txt = $("pdrill-input").value.trim();
         if (!txt) return;
-        pDrillState.inFlight = true;
+        pDrillState.inFlight = generation;
         $("btn-pdrill-next").disabled = true;
-        const generation = pDrillState.generation;
         try {
           const res = await apiFetch("/api/podcasts/drill/check", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ clip_id: pDrillState.current.clip_id, response_text: txt,
+              encounter_id: pDrillState.current.encounter_id,
               path_skill:pDrillState.path?.skill_id, path_reason:pDrillState.path?.reason,
               used_hint: pDrillState.hints > 0 || pDrillState.chatUsed }),
           });
@@ -8813,6 +9214,7 @@
           const data = await res.json();
           if (generation !== pDrillState.generation || data.clip_id !== pDrillState.current?.clip_id) return;
           const g = data.grade || {};
+          if (pDrillState.path) endDecision(true);
           pDrillState.checked = true;
           $("btn-pdrill-check").textContent = pDrillState.path ? "Continue practice" : "Next clip (Enter)";
           $("btn-pdrill-next").hidden = true;
@@ -8875,8 +9277,10 @@
             $("pdrill-feedback").style.display = "block";
           }
         } finally {
-          $("btn-pdrill-next").disabled = false;
-          pDrillState.inFlight = false;
+          if (generation === pDrillState.generation) {
+            $("btn-pdrill-next").disabled = false;
+            if (pDrillState.inFlight === generation) pDrillState.inFlight = null;
+          }
         }
       }
 
@@ -8887,7 +9291,7 @@
       });
       $("btn-pdrill-hint").addEventListener("click", () => {
         const d = pDrillState.current;
-        if (!d?.hint || pDrillState.checked || pDrillState.inFlight) return;
+        if (!d?.hint || pDrillState.checked || pDrillState.inFlight === pDrillState.generation) return;
         const fr = uiLang === "fr";
         const left = d.before.match(GLOSS_WORD_RE)?.slice(-2).join(" ");
         const right = d.after.match(GLOSS_WORD_RE)?.slice(0,2).join(" ");
@@ -9174,7 +9578,7 @@
           ${cue.clue ? '<button class="btn link" id="hint-more">Another clue</button>' : ""}
           <button class="btn link" id="hint-source">${complete ? "Open textbook" : "Open textbook (may reveal answer)"}</button>
         </div>`;
-        if (!complete) recordLessonHelp(runner.skill.episode);
+        persistAssist({used_hint_or_example:true}, activeInputEl()?.value, "transcript");
         if (cue.clue) $("hint-more").onclick = () => {
           drawer.querySelector("[role=status]").textContent = cue.clue;
           $("hint-more").remove();
@@ -9234,7 +9638,7 @@
           const page = ref && list.find(r => r.section_kind === "savoirs" &&
             Number(r.source_ref.match(/p\.\s*(\d+)/i)?.[1]) === ref.page);
           const selected = track || page || lessonBookmark(list, sk);
-          renderLesson(drawer, selected ? [selected] : [], selected);
+          await renderLesson(drawer, selected ? [selected] : [], selected);
         } else {
           if (!immState.podcasts.length) immState.podcasts = await fetchImmersionData("podcast");
           if (!loading.isConnected) return;
@@ -9250,6 +9654,14 @@
               </div>`
             : "";
           drawer.innerHTML = `<div style="font-size:0.84rem;"><strong>${escapeHtml(sk.title)}</strong> — ${escapeHtml(sk.one_sentence_rule)}</div>${podHtml}`;
+          if (pod) {
+            const details = drawer.querySelector("details");
+            details?.addEventListener("toggle", () => {
+              if (details.open && details.getClientRects().length) recordSourceRead("podcast_clip", pod.id);
+            });
+            persistAssist({used_hint_or_example:true}, activeInputEl()?.value, "transcript");
+            if (drawer.getClientRects().length) await recordSourceRead("podcast_clip", pod.id);
+          }
         }
       }
 
