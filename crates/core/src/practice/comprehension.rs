@@ -208,8 +208,37 @@ pub fn question_exercise_id(clip_id: &str, question_id: &str) -> String {
     format!("comp_{clip_id}_{question_id}")
 }
 
-pub fn parse_stored_questions(raw: &str) -> Vec<ComprehensionQuestion> {
-    serde_json::from_str::<Vec<ComprehensionQuestion>>(raw).unwrap_or_default()
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredComprehensionQuestions {
+    pub version: String,
+    pub questions: Vec<ComprehensionQuestion>,
+}
+
+pub fn parse_stored_questions(raw: &str) -> Option<StoredComprehensionQuestions> {
+    // Serde can deserialize a struct from an array; require the cache envelope.
+    if !raw.trim_start().starts_with('{') {
+        return None;
+    }
+    let stored: StoredComprehensionQuestions = serde_json::from_str(raw).ok()?;
+    (!stored.version.is_empty()).then_some(stored)
+}
+
+impl StoredComprehensionQuestions {
+    pub fn review_id(&self, slot_id: &str) -> String {
+        format!("{slot_id}-{}", self.version)
+    }
+
+    pub fn review_slot(&self, review_id: &str) -> Option<&str> {
+        let (slot_id, version) = review_id.split_once('-')?;
+        if version != self.version {
+            return None;
+        }
+        self.questions
+            .iter()
+            .find(|question| question.id == slot_id)
+            .map(|question| question.id.as_str())
+    }
 }
 
 /// Self-assessed comprehension review. Revealing key ideas before answering caps

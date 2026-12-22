@@ -548,6 +548,9 @@ pub fn split_sentence_parts(sentence: &str) -> Vec<String> {
         " parce que ",
         " donc ",
         " alors ",
+        " avec ",
+        " l'année ",
+        " l’année ",
     ] {
         let Some(idx) = trimmed.find(sep) else {
             continue;
@@ -558,7 +561,11 @@ pub fn split_sentence_parts(sentence: &str) -> Vec<String> {
             .trim_start_matches(sep.trim())
             .trim_start_matches(|c: char| c == ';' || c.is_whitespace())
             .trim();
-        if left.split_whitespace().count() >= 3 && right.split_whitespace().count() >= 3 {
+        let min_right = match sep {
+            " l'année " | " l’année " => 1,
+            _ => 3,
+        };
+        if left.split_whitespace().count() >= 3 && right.split_whitespace().count() >= min_right {
             let right = if sep == " ; " {
                 right.to_string()
             } else {
@@ -645,7 +652,7 @@ pub fn sentence_repair(
         } else if changes.len() == 1 && changes[0].kind == DiffKind::Missing {
             format!("Check the missing word « {} ».", changes[0].text)
         } else {
-            "Check the highlighted differences, then retype the full sentence from memory.".into()
+            "Check the model sentence, then retype the full sentence from memory.".into()
         }
     } else {
         grade
@@ -690,12 +697,45 @@ fn has_french_clause_marker(norm: &str) -> bool {
     })
 }
 
+fn criterion_clean_text(input: &str) -> String {
+    input.replace(
+        |c: char| {
+            matches!(
+                c,
+                ',' | ';'
+                    | ':'
+                    | '.'
+                    | '!'
+                    | '?'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | '«'
+                    | '»'
+            )
+        },
+        " ",
+    )
+}
+
 fn contains_token_or_phrase(haystack: &str, needle: &str) -> bool {
-    let words: Vec<&str> = needle.split_whitespace().collect();
+    let words: Vec<&str> = needle
+        .split_whitespace()
+        .map(|tok| tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-'))
+        .filter(|tok| !tok.is_empty())
+        .collect();
     if words.is_empty() {
         return false;
     }
-    let hay_tokens: Vec<&str> = haystack.split_whitespace().collect();
+    let hay_tokens: Vec<&str> = haystack
+        .split_whitespace()
+        .map(|tok| tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-'))
+        .filter(|tok| !tok.is_empty())
+        .collect();
     if words.len() == 1 {
         let n = words[0];
         return hay_tokens
@@ -1274,8 +1314,11 @@ pub fn evaluate_open_criteria(
     criteria: &[OpenCriterion],
     learner_answer: &str,
 ) -> Vec<OpenCriterionResult> {
-    let stripped = strip_accents(learner_answer);
-    let has_clause_len = stripped.split_whitespace().count() >= 4;
+    let raw = strip_accents(learner_answer);
+    let has_clause_len = raw.split_whitespace().count() >= 4;
+    // Punctuation must not be glued to a cue token: « chargée : » normalizes
+    // to « chargee: » and would otherwise miss the adjective cue.
+    let stripped = criterion_clean_text(&raw);
     criteria
         .iter()
         .map(|c| {
@@ -1284,9 +1327,9 @@ pub fn evaluate_open_criteria(
             } else if c.required_any_tokens.is_empty() {
                 !stripped.is_empty()
             } else {
-                c.required_any_tokens
-                    .iter()
-                    .any(|tok| contains_token_or_phrase(&stripped, &strip_accents(tok)))
+                c.required_any_tokens.iter().any(|tok| {
+                    contains_token_or_phrase(&stripped, &criterion_clean_text(&strip_accents(tok)))
+                })
             };
             OpenCriterionResult {
                 id: c.id.clone(),
@@ -1399,7 +1442,10 @@ pub fn grade_open_answer(
 
 /// Deterministic one-line grammar explanation for common adapted tasks where
 /// the source workbook does not carry its own diagnostics.
-pub fn answer_explanation(exercise: &PracticeExercise, expected: &str) -> Option<String> {
+pub fn answer_explanations(
+    exercise: &PracticeExercise,
+    expected: &str,
+) -> Option<(&'static str, &'static str)> {
     let feature = exercise.feature_tag.as_deref().unwrap_or("").to_lowercase();
     let prompt = exercise.prompt.to_lowercase();
     let pattern = exercise.pattern_group.to_lowercase();
@@ -1409,14 +1455,30 @@ pub fn answer_explanation(exercise: &PracticeExercise, expected: &str) -> Option
     if is_contraction {
         let answer = expected.trim().trim_matches(|c: char| !c.is_alphabetic());
         return match answer.to_lowercase().as_str() {
-            "du" => Some("« de » + « le » contracts to « du » (masculine singular).".into()),
-            "des" => Some("« de » + « les » contracts to « des » (plural).".into()),
-            "au" => Some("« à » + « le » contracts to « au » (masculine singular).".into()),
-            "aux" => Some("« à » + « les » contracts to « aux » (plural).".into()),
+            "du" => Some((
+                "« de » + « le » contracts to « du » (masculine singular).",
+                "« de » + « le » se contracte en « du » (masculin singulier).",
+            )),
+            "des" => Some((
+                "« de » + « les » contracts to « des » (plural).",
+                "« de » + « les » se contracte en « des » (pluriel).",
+            )),
+            "au" => Some((
+                "« à » + « le » contracts to « au » (masculine singular).",
+                "« à » + « le » se contracte en « au » (masculin singulier).",
+            )),
+            "aux" => Some((
+                "« à » + « les » contracts to « aux » (plural).",
+                "« à » + « les » se contracte en « aux » (pluriel).",
+            )),
             _ => None,
         };
     }
     None
+}
+
+pub fn answer_explanation(exercise: &PracticeExercise, expected: &str) -> Option<String> {
+    answer_explanations(exercise, expected).map(|(en, _)| en.into())
 }
 
 pub fn grade_answer(

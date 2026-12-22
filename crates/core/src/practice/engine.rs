@@ -164,10 +164,83 @@ pub struct SetSlot {
     pub last_verdict: Option<GradeVerdict>,
     #[serde(default)]
     pub repair_prompted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_arm: Option<RetryArm>,
     #[serde(default)]
     pub remediation_spawned: bool,
     #[serde(default)]
     pub is_uncertain: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryArm {
+    RetryFirst,
+    RevealFirst,
+}
+
+impl SetSlot {
+    pub fn retry_limit_reached(&self) -> bool {
+        match self.retry_arm {
+            Some(RetryArm::RetryFirst) => {
+                self.attempts_on_slot >= 2 || self.assistance.revealed_solution
+            }
+            Some(RetryArm::RevealFirst) => true,
+            None => false,
+        }
+    }
+}
+
+/// Evaluated after the original check, before any exposure to the correction.
+pub fn retry_eligible(set: &ActivePracticeSet) -> bool {
+    !matches!(
+        set.mode,
+        PracticeMode::TestOut | PracticeMode::DelayedReview
+    ) && set.slots.get(set.current_idx).is_some_and(|slot| {
+        slot.retry_arm.is_none()
+            && slot.first_attempt_done
+            && slot.attempts_on_slot == 1
+            && !slot.completed
+            && !slot.hint_used_before_first
+            && !slot.self_assessed_only
+            && !slot.is_uncertain
+            && !slot.is_remediation
+            && !slot.is_requeued_error
+            && !slot.is_review
+            && !slot.chat_review
+            && !slot.held_out
+            && matches!(
+                slot.last_verdict,
+                Some(
+                    GradeVerdict::GrammarError
+                        | GradeVerdict::MinorAccent
+                        | GradeVerdict::UnmetRequestedForm
+                )
+            )
+    })
+}
+
+#[derive(Default, Deserialize)]
+pub struct RetryHistory {
+    pub retries: u32,
+    pub reveals: u32,
+    pub elapsed_days: i64,
+}
+
+impl RetryHistory {
+    /// Randomize the first member of each pair, then balance the other.
+    pub fn assign(&self, retry_first: bool) -> Option<RetryArm> {
+        if self.elapsed_days >= 14 || (self.retries >= 20 && self.reveals >= 20) {
+            return None;
+        }
+        Some(
+            if self.retries < self.reveals || (self.retries == self.reveals && retry_first) {
+                RetryArm::RetryFirst
+            } else {
+                RetryArm::RevealFirst
+            },
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +426,7 @@ pub(super) fn make_slot(
         last_request_id: None,
         last_verdict: None,
         repair_prompted: false,
+        retry_arm: None,
         remediation_spawned: false,
         is_uncertain: false,
     }
@@ -991,10 +1065,39 @@ pub fn record_slot_submission_with_context(
     exercise: &PracticeExercise,
     curriculum: &PracticeCurriculum,
     grade_result: &GradeResult,
+    assist_flags: AssistanceFlags,
+    request_id: Option<&str>,
+    learner_answer: &str,
+    existing_memory: Option<&PracticeMemoryRecord>,
+    now: DateTime<Utc>,
+) -> Option<SubmissionUpdate> {
+    record_slot_submission_with_fsrs(
+        set,
+        exercise,
+        curriculum,
+        grade_result,
+        assist_flags,
+        request_id,
+        learner_answer,
+        existing_memory,
+        DEFAULT_DESIRED_RETENTION,
+        &FsrsWeights::default(),
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_slot_submission_with_fsrs(
+    set: &mut ActivePracticeSet,
+    exercise: &PracticeExercise,
+    curriculum: &PracticeCurriculum,
+    grade_result: &GradeResult,
     mut assist_flags: AssistanceFlags,
     request_id: Option<&str>,
     learner_answer: &str,
     existing_memory: Option<&PracticeMemoryRecord>,
+    desired_retention: f64,
+    fsrs_weights: &FsrsWeights,
     now: DateTime<Utc>,
 ) -> Option<SubmissionUpdate> {
     if set.current_idx >= set.slots.len() {
@@ -1061,6 +1164,7 @@ pub fn record_slot_submission_with_context(
     let is_remediation = set.slots[set.current_idx].is_remediation;
     let assisted = assist_flags.is_assisted();
     let self_assessed = grade_result.self_assessed_only;
+    let is_original_non_remedial_attempt = is_first_attempt && !is_requeued && !is_remediation;
 
     {
         let slot = &mut set.slots[set.current_idx];
@@ -1072,8 +1176,10 @@ pub fn record_slot_submission_with_context(
         if is_first_attempt {
             slot.first_attempt_done = true;
             slot.hint_used_before_first = assisted;
-            slot.first_attempt_independent_pass =
-                grade_result.passed && !assisted && !self_assessed;
+            slot.first_attempt_independent_pass = is_original_non_remedial_attempt
+                && grade_result.passed
+                && !assisted
+                && !self_assessed;
         }
         if grade_result.passed {
             slot.completed = true;
@@ -1086,7 +1192,7 @@ pub fn record_slot_submission_with_context(
     let mut fsrs_update = None;
     let mut remediation_inserted_count = 0usize;
 
-    if is_first_attempt {
+    if is_original_non_remedial_attempt {
         if let Some(cat) = grade_result.error_category {
             if !set.missed_categories.contains(&cat) {
                 set.missed_categories.push(cat);
@@ -1122,8 +1228,8 @@ pub fn record_slot_submission_with_context(
                 mem_state.as_ref(),
                 grade,
                 elapsed_days,
-                DEFAULT_DESIRED_RETENTION,
-                &FsrsWeights::default(),
+                desired_retention,
+                fsrs_weights,
                 now,
             );
             fsrs_update = Some(FsrsUpdatePlan {

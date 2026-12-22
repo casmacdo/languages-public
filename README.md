@@ -1,59 +1,31 @@
-# Languages — Public Repository
+# Adaptive Learning Platform — Sanitized Public Infrastructure & Blueprint
 
-A public snapshot of a single-learner adaptive French (`fr-QC`) learning
-system built for the Cloudflare Free Tier.
+A sanitized public snapshot of a single-learner adaptive learning infrastructure built on **Rust (`crates/core`) + Thin Cloudflare Worker (`< 10 ms` CPU) + Cloudflare D1/R2 + Local Immutable Provenance Registry (Python/SQLite) + Remote MCP Firewall**.
 
-> **This is a generated public snapshot.** The full private working repo keeps
-> the complete licensed practice corpus, audio, curriculum graph, learner data
-> and corpus-specific regression suite. This repository exposes the software
-> architecture and a small original demo fixture so you can inspect and run the
-> structure without redistributing private or third-party course content.
+> **Start here if you are an AI agent or engineer applying these patterns to another domain:**
+> Read **[`docs/ARCHITECTURE_BLUEPRINT.md`](docs/ARCHITECTURE_BLUEPRINT.md)** and **[`AGENTS.md`](AGENTS.md)** first. They distill the domain-agnostic architecture, database immutability locks, multi-context building-block transfer, single unified attention stream, two-way MCP anti-poisoning firewall, and continuous learning-efficiency loop.
 
-## What is here
+> **Data boundary:** This is a generated public snapshot with a small original MIT-licensed demo fixture. The private working repository retains private learner logs, audio recordings, and licensed course materials. No commercial textbook content, copyrighted media, personal URLs, or secrets are included here.
 
-- **Shared Rust core** — DTOs, FSRS-6 inference and deterministic flag-to-grade
-  mapping, planner, grading/diff/repair logic, practice-set engine, recall queue,
-  provenance checks, and curriculum-graph evaluation.
-- **Thin Cloudflare Worker** — OAuth 2.1 + PKCE + DCR, Remote MCP, ingest API,
-  D1 persistence, R2 audio streaming, and static `/player` serving.
-- **Zero-build Shadowing PWA UI** — single-file `web/index.html` with warm
-  forest palette, home-first navigation, knowledge map, practice runner,
-  listening/reading surfaces, and review queues.
-- **Local ML sidecar** — `ml/analyze.py` PEP 723 script for WhisperX alignment
-  and spaCy analysis.
-- **Schema and migrations** — D1 SQL migrations and demo fixtures showing the
-  practice-pack and curriculum-graph formats.
-- **Focused public tests** — `crates/core/tests/demo_smoke.rs` and
-  `scripts/test_public_demo.py` validate the architecture against the demo
-  fixture; full corpus tests stay private.
+## Core Design Patterns Included
 
-See [OVERVIEW.md](OVERVIEW.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-for architecture, data-boundary, and extension notes.
-
-## Demo fixture
-
-The public demo uses small original content authored for this repository:
-
-- `crates/core/data/practice_pack.json` — two A2/QC3 skills, eight exercises,
-  and localized instruction fields using the full practice schema.
-- `crates/core/data/curriculum_graph.json` and
-  `crates/core/src/curriculum_graph_data.rs` — three demo objectives showing
-  competency and lexical links, provenance, prerequisites, and priority inputs.
-- No audio files are included; the demo works with typed practice. Add your own
-  licensed audio to `web/audio/practice/` and reference it from an exercise
-  `audio` field to enable listening practice.
-
-## Quick local start
-
-```bash
-cp .dev.vars.example .dev.vars
-# Set strong values in .dev.vars for local use only.
-wrangler d1 migrations apply languages-db --local
-wrangler dev --local --port 8787
-```
-
-Open `http://127.0.0.1:8787/player` and unlock with your local
-`USER_PASSPHRASE`.
+1. **North Star (`docs/OPTIMIZATION_LOOP.md`, `docs/ATTENTION_SYSTEMS.md`):** Optimize **durable, unaided delayed recall and real-world transfer per active minute**, pruning any UX or content tactic that increases clicks without improving retention per minute.
+2. **Immutable Provenance-Tracked Ingestion (`scripts/content_registry.py`, `docs/CONTENT_REGISTRY.md`):**
+   - Mandatory intake metadata, SHA-256 source blobs, executable quarantine, and separated `origin` / `extraction_method` / `validity` / `assessment_role` axes.
+   - Dual-extractor PDF copy checks routing disagreements to `parse_review_queue` (never AI-repaired).
+   - Database-level `BEFORE UPDATE` / `BEFORE DELETE` immutability triggers in both local SQLite and edge Cloudflare D1 (`migrations/0023`–`0024`), with atomic `verified_active.release_id` pointer switches (`scripts/publish_strict_release.py`).
+3. **Competency Spine, Multi-Context Building-Block Transfer & Holdout Isolation (`crates/core/src/registry_practice.rs`, `crates/core/src/curriculum_graph.rs`):**
+   - Expert-first competency spine + atomic building blocks indexed across multiple verified source contexts so per-`(building_block, modality)` FSRS rotates each review into a fresh verified context.
+   - Permanent `assessment_role = 'holdout'` isolation for honest external transfer calibration.
+4. **Single Unified Attention Stream UX (`web/index.html`, `web/app/03_home_stream.js`):**
+   - One optimal next action per screen, interleaving due verified retrieval, unseen holdout checks, and modality reps.
+   - Inline zero-penalty session modality mute (e.g., skipping speaking in public), strict publisher-only toggle, searchable verified reference notes, Enter-driven error-correction rehearsal logged separately from first attempts, and automated light-mode UI geometry checks (`scripts/ui_quality.py`).
+5. **Two-Way AI Conversation / MCP Firewall (`crates/core/src/speaking_focus.rs`, `crates/worker/src/mcp.rs`):**
+   - Targeted read-only focus briefs + batched end-of-session observations with idempotency, error caps, avoidance detection (`elicited - produced`), short TTL decay, and priority-boost-only isolation.
+6. **External Immersion Tracking (`crates/core/src/immersion.rs`, `crates/worker/src/immersion.rs`, `migrations/0022`):**
+   - OAuth-based external listening/immersion tracking paired with 1-tap manual logging.
+7. **Continuous Optimization Skills (`.agents/skills/*/SKILL.md`):**
+   - Six specialized domain loops (`learning-loop`, `ui-loop`, `integration-loop`, `content-loop`, `system-loop`, `platform-critic`) operating on objective delayed-recall telemetry and bounded stop rules.
 
 ## Verification
 
@@ -61,37 +33,17 @@ Open `http://127.0.0.1:8787/player` and unlock with your local
 scripts/verify.sh
 ```
 
-Or run the same steps as CI:
+Runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p core --test demo_smoke`, `wasm32` checks for `core` and `french-worker`, `scripts/test_public_demo.py`, `scripts/test_content_registry.py`, and `ml/test_acoustic.py`.
+
+## Quick Local Start
 
 ```bash
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p core --test demo_smoke
-cargo check -p core --target wasm32-unknown-unknown
-cargo check -p french-worker --target wasm32-unknown-unknown
-python3 scripts/test_public_demo.py
-python3 ml/test_acoustic.py
+cp .dev.vars.example .dev.vars
+# Set strong local-only values in .dev.vars
+wrangler d1 migrations apply languages-db --local
+wrangler dev --local --port 8787
 ```
 
-## Data boundary & licenses
+## License
 
-- Code and the original demo fixtures are **MIT** licensed (see `LICENSE`).
-- No commercial textbook content, course audio, private learner data, or
-  restricted curriculum-inventory labels are included.
-- The legacy field names `par_ici_*` / `francium_ref` in the practice-pack schema
-  are compatibility names; the demo values are original fixture data.
-- See [CONTENT_LICENSE.md](CONTENT_LICENSE.md) and [OVERVIEW.md](OVERVIEW.md).
-
-## Bring your own content
-
-A private deployment can load additional licensed packs without changing the
-public source tree:
-
-1. Replace the demo fixture with a pack matching the existing schema (or keep it
-   private and use the Worker's private-practice ingestion path).
-2. Generate your own curriculum graph from sources you may use and replace the
-   demo graph/data file.
-3. Add licensed audio under `web/audio/practice/` or stream from private R2.
-
-The full private implementation also keeps its corpus-specific tests, ingestion
-scripts, audio tooling, and optimization ledgers out of this repository.
+- Code, architecture blueprint, and original demo fixtures are **MIT** licensed (see [`LICENSE`](LICENSE) and [`CONTENT_LICENSE.md`](CONTENT_LICENSE.md)).

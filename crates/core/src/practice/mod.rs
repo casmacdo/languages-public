@@ -7,6 +7,8 @@ pub mod grader;
 pub mod intelligence;
 pub mod path;
 pub mod podcast_drill;
+pub mod private_pack;
+pub mod source;
 
 use crate::models::CefrBand;
 use crate::taxonomy::{ErrorCategory, QcLevel};
@@ -98,6 +100,60 @@ pub enum AudioOrigin {
     HumanQuebec,
     HumanFrench,
     NeuralTtsFrCa,
+    /// French neural speech without a verified Canadian locale.
+    NeuralTtsFrench,
+}
+
+impl AudioOrigin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HumanQuebec => "human_quebec",
+            Self::HumanFrench => "human_french",
+            Self::NeuralTtsFrCa => "neural_tts_fr_ca",
+            Self::NeuralTtsFrench => "neural_tts_french",
+        }
+    }
+}
+
+/// Return the opaque asset ID from a local practice-audio URL. Query strings,
+/// remote URLs, traversal and unknown extensions are not asset identities.
+pub fn audio_clip_id_from_url(url: &str) -> Option<&str> {
+    if url.contains(['?', '#']) {
+        return None;
+    }
+    let path = url
+        .strip_prefix("/api/player/audio/")
+        .or_else(|| url.strip_prefix("/audio/practice/"))?;
+    if path.is_empty() || path.contains('/') {
+        return None;
+    }
+    let id = path
+        .rsplit_once('.')
+        .filter(|(_, extension)| {
+            matches!(*extension, "mp3" | "opus" | "ogg" | "wav" | "webm" | "m4a")
+        })
+        .map_or(path, |(stem, _)| stem);
+    (id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b)))
+    .then_some(id)
+}
+
+/// Only an explicit numeric suffix opts a clip ID into immutable versioning.
+/// Legacy IDs remain playable but cannot be overwritten as versioned assets.
+pub fn is_immutable_clip_id(id: &str) -> bool {
+    let Some((prefix, version)) = id.rsplit_once("_v") else {
+        return false;
+    };
+    !prefix.is_empty() && !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Only an explicit numeric version is treated as an immutable clip identity.
+/// Legacy URLs remain playable but cannot enter a versioned voice comparison.
+pub fn immutable_clip_id_from_url(url: &str) -> Option<&str> {
+    let id = audio_clip_id_from_url(url)?;
+    is_immutable_clip_id(id).then_some(id)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +164,45 @@ pub struct AudioAsset {
     pub license: String,
     #[serde(default)]
     pub source_url: Option<String>,
+}
+
+impl AudioAsset {
+    pub fn immutable_clip_id(&self) -> Option<&str> {
+        immutable_clip_id_from_url(&self.url)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioRole {
+    Prompt,
+    Answer,
+}
+
+impl AudioRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Answer => "answer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentationAudio {
+    pub role: AudioRole,
+    pub clip_id: Option<String>,
+    pub origin: AudioOrigin,
+    pub asset_url: String,
+}
+
+impl PresentationAudio {
+    pub const fn classification(&self) -> &'static str {
+        match &self.clip_id {
+            Some(_) => "classified",
+            None => "unclassified",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,6 +322,26 @@ pub struct PracticeExercise {
     pub required_time_forms: Vec<String>,
     #[serde(default)]
     pub target_markers: Vec<String>,
+}
+
+/// Snapshot the server-owned prompt/answer assets for one presentation. The
+/// explicit version suffix opts an asset into comparison; legacy assets remain
+/// visible as unclassified rather than receiving a retroactive identity.
+pub fn presentation_audio_assets(exercise: &PracticeExercise) -> Vec<PresentationAudio> {
+    [
+        (AudioRole::Prompt, exercise.prompt_audio.as_ref()),
+        (AudioRole::Answer, exercise.answer_audio.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(role, asset)| {
+        asset.map(|asset| PresentationAudio {
+            role,
+            clip_id: asset.immutable_clip_id().map(str::to_owned),
+            origin: asset.origin,
+            asset_url: asset.url.clone(),
+        })
+    })
+    .collect()
 }
 
 impl PracticeExercise {

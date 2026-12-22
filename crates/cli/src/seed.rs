@@ -53,6 +53,7 @@ pub fn build_seed_payload(marches_rss_url: String) -> SeedPayload {
         active_qc_level: QcLevel::Qc3,
         track_mode: TrackMode::TwoWeekTrial,
         daily_chunk_budget: 3,
+        strict_publisher_only: false,
         updated_at: now,
     };
 

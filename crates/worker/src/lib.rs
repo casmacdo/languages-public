@@ -1,13 +1,20 @@
 mod db;
+mod immersion;
 mod ingest;
 mod learning_path;
 mod mcp;
 mod oauth;
 mod player;
 mod practice;
+mod registry_practice;
+mod source_practice;
 
 use serde_json::json;
 use worker::{event, Context, Env, Headers, Method, Request, Response, Result, Router};
+
+pub(crate) fn unauthorized() -> Result<Response> {
+    Ok(Response::from_json(&json!({ "error": "Unauthorized" }))?.with_status(401))
+}
 
 fn apply_cors(resp: Response) -> Result<Response> {
     let status = resp.status_code();
@@ -155,9 +162,45 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             player::handle_resolve_gaps_review,
         )
         .post_async("/api/media-log", player::handle_log_media)
+        .get_async("/api/immersion/summary", immersion::handle_summary)
+        .post_async("/api/immersion/log", immersion::handle_quick_log)
+        .get_async(
+            "/api/immersion/spotify/connect",
+            immersion::handle_spotify_connect,
+        )
+        .get_async(
+            "/api/immersion/spotify/callback",
+            immersion::handle_spotify_callback,
+        )
+        .post_async(
+            "/api/immersion/spotify/sync",
+            immersion::handle_spotify_sync,
+        )
+        .post_async(
+            "/api/immersion/spotify/disconnect",
+            immersion::handle_spotify_disconnect,
+        )
         // Effortless Active Practice Engine (Par ici A2 Ep. 1-4 + Francium)
         .post_async("/api/feedback", player::handle_feedback)
         .get_async("/api/practice/home", practice::handle_practice_home)
+        .get_async("/api/practice/source", source_practice::present)
+        .post_async("/api/practice/source/check", source_practice::check)
+        .get_async("/api/practice/source/audio/:digest", source_practice::audio)
+        .get_async("/api/verified/next", registry_practice::handle_next)
+        .post_async("/api/verified/check", registry_practice::handle_check)
+        .get_async(
+            "/api/verified/shadowing",
+            registry_practice::handle_shadowing_list,
+        )
+        .post_async(
+            "/api/verified/shadowing/log",
+            registry_practice::handle_shadowing_log,
+        )
+        .get_async("/api/verified/audio/:key", registry_practice::handle_audio)
+        .get_async(
+            "/api/verified/notes",
+            registry_practice::handle_reference_notes,
+        )
         .post_async("/api/practice/start", practice::handle_practice_start)
         .post_async("/api/practice/assist", practice::handle_practice_assist)
         .post_async("/api/practice/check", practice::handle_practice_check)
@@ -190,10 +233,12 @@ pub async fn main(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             practice::handle_practice_skip,
         )
         .get_async("/audio/practice/:filename", practice::handle_practice_audio)
-        // Shadowing Player + Player API
+        // Web App static assets & Player API
         .get_async("/", player::handle_player_page)
         .get_async("/player", player::handle_player_page)
         .get_async("/player/", player::handle_player_page)
+        .get_async("/styles.css", player::handle_static_asset)
+        .get_async("/app/*path", player::handle_static_asset)
         .post_async("/api/player/login", oauth::handle_player_login)
         .post_async("/api/player/logout", oauth::handle_player_logout)
         .get_async("/api/player/daily", player::handle_player_daily)

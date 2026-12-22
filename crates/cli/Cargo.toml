@@ -7,10 +7,6 @@ edition.workspace = true
 name = "french-cli"
 path = "src/main.rs"
 
-[[bin]]
-name = "languages"
-path = "src/main.rs"
-
 [dependencies]
 anyhow = "1"
 blake3.workspace = true
@@ -23,7 +19,7 @@ rss = "2"
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tutor_core = { package = "core", path = "../core" }

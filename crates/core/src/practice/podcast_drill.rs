@@ -362,6 +362,24 @@ pub fn schedule_drill(
     previous: Option<&ReviewTransition>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> (FsrsGrade, ReviewTransition) {
+    schedule_drill_with_fsrs(
+        result,
+        hinted,
+        previous,
+        DEFAULT_DESIRED_RETENTION,
+        &FsrsWeights::default(),
+        now,
+    )
+}
+
+pub fn schedule_drill_with_fsrs(
+    result: &GradeResult,
+    hinted: bool,
+    previous: Option<&ReviewTransition>,
+    desired_retention: f64,
+    weights: &FsrsWeights,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (FsrsGrade, ReviewTransition) {
     let grade = map_flags_to_grade(&BehavioralFlags {
         recalled: result.passed,
         needed_hint: hinted,
@@ -385,8 +403,8 @@ pub fn schedule_drill(
             memory.as_ref(),
             grade,
             days,
-            DEFAULT_DESIRED_RETENTION,
-            &FsrsWeights::default(),
+            desired_retention,
+            weights,
             now,
         ),
     )
@@ -425,7 +443,6 @@ pub fn schedule_content_recall(
     });
     let memory = previous.map(|(mem, _)| mem);
     let transition = review_card(memory, grade, days, desired_retention, weights, now);
-    let is_delayed_first =
-        previous.is_none() || last_at.is_some_and(|last| (now - last).num_seconds() >= 86_400);
+    let is_delayed_first = last_at.is_some_and(|last| (now - last).num_seconds() >= 86_400);
     (grade, transition, is_delayed_first)
 }

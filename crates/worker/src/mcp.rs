@@ -3,6 +3,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use tutor_core::curriculum_graph::load_curriculum_graph;
 use tutor_core::fsrs::{map_flags_to_grade, review_card, CardState, FsrsWeights, MemoryState};
 use tutor_core::grader::{
     evaluate_model_compared, grade_fixed_answer, promote_tutor_verified_answer,
@@ -14,6 +15,10 @@ use tutor_core::models::{
 };
 use tutor_core::planner::{
     advance_oral_schedule, build_daily_plan, render_tutor_diff_markdown, DailyPlan,
+};
+use tutor_core::speaking_focus::{
+    build_speaking_focus, validate_speaking_observation, SpeakingFocusInput,
+    SpeakingObservationInput,
 };
 use tutor_core::taxonomy::{
     Authorship, CspsLevel, DistributionScope, ErrorCategory, QcLevel, ScoringMode, TrackMode,
@@ -357,6 +362,37 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "get_speaking_focus",
+            "description": "Return a compact, provenance-safe speaking brief for live voice chat: 1-2 official PO competencies at the active QC band, due speaking targets, structured recent error counts, and Québec-register coaching guardrails.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "qc_level": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "log_speaking_observation",
+            "description": "Submit one batched, idempotent end-of-session conversational observation with anti-poisoning firewall (model_id provenance, avoidance tracking, 14-day TTL, priority-boost only; never mutates verified content or authoritative drill grades).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id", "model_id", "qc_level", "duration_secs"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "model_id": { "type": "string" },
+                    "qc_level": { "type": "string" },
+                    "duration_secs": { "type": "number" },
+                    "elicited_targets": { "type": "array", "items": { "type": "string" } },
+                    "produced_targets": { "type": "array", "items": { "type": "string" } },
+                    "observed_errors": { "type": "array", "items": { "type": "string" } },
+                    "asr_uncertain": { "type": "boolean" },
+                    "brief_summary": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "export_tutor_diff",
             "description": "Export the 1-page Markdown Friday Tutor Diff Sheet combining self-transcriptions, hesitations, missed phrases, and content gaps.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
@@ -418,6 +454,8 @@ async fn dispatch_tool(db: &D1Database, name: &str, args: Value) -> Result<Value
         "promote_tutor_answer" => tool_promote_tutor_answer(db, args).await,
         "capture_missed_phrase" => tool_capture_missed_phrase(db, args).await,
         "log_speaking_attempt" => tool_log_speaking_attempt(db, args).await,
+        "get_speaking_focus" => tool_get_speaking_focus(db, args).await,
+        "log_speaking_observation" => tool_log_speaking_observation(db, args).await,
         "export_tutor_diff" => tool_export_tutor_diff(db).await,
         "list_content_gaps" => tool_list_content_gaps(db).await,
         "log_external_media" => tool_log_external_media(db, args).await,
@@ -998,6 +1036,81 @@ async fn tool_log_speaking_attempt(db: &D1Database, args: Value) -> Result<Value
     db::upsert_speaking_attempt(db, &attempt).await?;
     Ok(tool_ok(
         &serde_json::to_value(&attempt).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+#[derive(Deserialize)]
+struct GetSpeakingFocusArgs {
+    qc_level: Option<QcLevel>,
+}
+
+async fn tool_get_speaking_focus(db: &D1Database, args: Value) -> Result<Value> {
+    let parsed: GetSpeakingFocusArgs = match serde_json::from_value(args) {
+        Ok(p) => p,
+        Err(e) => return Ok(tool_err(format!("Invalid get_speaking_focus args: {e}"))),
+    };
+    let now = Utc::now();
+    let profile = db::get_profile(db)
+        .await?
+        .unwrap_or_else(|| db::default_profile(now));
+    let active_qc = parsed.qc_level.unwrap_or(profile.active_qc_level);
+    let due_chat = db::due_chat_focus(db, now).await.unwrap_or_default();
+    let missed = db::list_missed_phrases(db).await.unwrap_or_default();
+    let graph = load_curriculum_graph();
+    let brief = build_speaking_focus(&SpeakingFocusInput {
+        active_qc_level: active_qc,
+        target_dialect: &profile.target_dialect,
+        topics: &profile.topics,
+        due_chat_focus: &due_chat,
+        missed_phrases: &missed,
+        recent_errors: &[],
+        graph: &graph,
+        now,
+    });
+    Ok(tool_ok(
+        &serde_json::to_value(&brief).unwrap_or_else(|_| json!({})),
+    ))
+}
+
+async fn tool_log_speaking_observation(db: &D1Database, args: Value) -> Result<Value> {
+    let parsed: SpeakingObservationInput = match serde_json::from_value(args) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(tool_err(format!(
+                "Invalid log_speaking_observation args: {e}"
+            )))
+        }
+    };
+    let now = Utc::now();
+    let validated = match validate_speaking_observation(parsed, now) {
+        Ok(v) => v,
+        Err(msg) => return Ok(tool_err(format!("Observation firewall rejected: {msg}"))),
+    };
+    let metrics_json = serde_json::to_string(&validated).ok();
+    let attempt = SpeakingAttempt {
+        id: validated.idempotency_key.clone(),
+        sequence_id: None,
+        qc_level: validated.qc_level,
+        sprint_round: SpeakingSprintRound::Unscripted30s,
+        duration_secs: validated.duration_secs,
+        audio_r2_key: None,
+        self_transcript: None,
+        hesitation_notes: Some(format!(
+            "ai_observation({}) avoided={}",
+            validated.model_id,
+            validated.avoided_targets.join(",")
+        )),
+        rubric: CommunicativeRubric::default(),
+        acoustic_metrics_json: metrics_json,
+        objective_id: None,
+        content_ref: Some(validated.session_id.clone()),
+        content_type: Some(validated.evidence_origin.clone()),
+        skill_id: None,
+        created_at: now,
+    };
+    db::upsert_speaking_attempt(db, &attempt).await?;
+    Ok(tool_ok(
+        &serde_json::to_value(&validated).unwrap_or_else(|_| json!({})),
     ))
 }
 

@@ -159,6 +159,76 @@ pub struct LearnerObjectiveState {
     pub blocked_by: Vec<String>,
     pub priority_score: f64,
     pub priority_factors: PriorityFactors,
+    #[serde(default)]
+    pub learner_evidence: ObjectiveEvidence,
+}
+
+/// Observed set results are skill-level, not evidence of individual words or modalities.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObjectiveEvidence {
+    pub direct_skill: Option<IndependentSkillResult>,
+    pub linked_skills_with_results: usize,
+    pub recognition: UnknownEvidence,
+    pub production: UnknownEvidence,
+    pub listening: UnknownEvidence,
+    pub spelling: UnknownEvidence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownEvidence {
+    Unknown,
+}
+
+impl Default for ObjectiveEvidence {
+    fn default() -> Self {
+        Self {
+            direct_skill: None,
+            linked_skills_with_results: 0,
+            recognition: UnknownEvidence::Unknown,
+            production: UnknownEvidence::Unknown,
+            listening: UnknownEvidence::Unknown,
+            spelling: UnknownEvidence::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndependentSkillResult {
+    pub sets_completed: u32,
+    pub last_independent_score: u32,
+    pub last_set_total: u32,
+}
+
+fn objective_evidence<'a>(
+    id: &str,
+    kind: ObjectiveKind,
+    skill_ids: impl Iterator<Item = &'a str>,
+    signals: &HashMap<&str, &LearnerSkillSignal>,
+) -> ObjectiveEvidence {
+    let mut direct_skill = None;
+    let mut linked_skills_with_results = 0;
+    for skill_id in skill_ids {
+        let Some(signal) = signals.get(skill_id).filter(|s| {
+            s.status != SkillStatus::Skipped && s.sets_completed > 0 && s.last_set_total > 0
+        }) else {
+            continue;
+        };
+        if kind == ObjectiveKind::Competency && id.strip_prefix("skill.") == Some(skill_id) {
+            direct_skill = Some(IndependentSkillResult {
+                sets_completed: signal.sets_completed,
+                last_independent_score: signal.last_independent_score,
+                last_set_total: signal.last_set_total,
+            });
+        } else if matches!(kind, ObjectiveKind::Lexeme | ObjectiveKind::Expression) {
+            linked_skills_with_results += 1;
+        }
+    }
+    ObjectiveEvidence {
+        direct_skill,
+        linked_skills_with_results,
+        ..ObjectiveEvidence::default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -186,8 +256,9 @@ pub struct GraphEvaluation {
 }
 
 /// Learner evidence supplied by the practice layer. It mirrors the persisted
-/// `practice_skill_state` row without coupling core to D1.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `practice_skill_state` row (plus optional FSRS memory retrievability/lapses)
+/// without coupling core to D1.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LearnerSkillSignal {
     pub skill_id: String,
     pub status: SkillStatus,
@@ -197,6 +268,10 @@ pub struct LearnerSkillSignal {
     pub best_independent_score: u32,
     pub advanced: bool,
     pub verified_mastery: bool,
+    #[serde(default)]
+    pub memory_retrievability: Option<f64>,
+    #[serde(default)]
+    pub memory_lapses: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -452,31 +527,45 @@ pub fn validate_curriculum_graph(graph: &CurriculumGraph) -> Result<(), String> 
     Ok(())
 }
 
-/// Deterministic smoothed mastery estimate from a skill's persisted progress.
-/// Verified mastery is the only direct mastery signal; other scores remain
-/// provisional until independent production is verified.
+/// Deterministic smoothed mastery estimate from a skill's persisted progress
+/// and live FSRS memory retrievability/lapses. Verified mastery starts at 0.95
+/// and decays smoothly when active FSRS cards drop below 85% retrievability or
+/// accumulate lapses, pulling fading skills back into priority.
 pub fn estimate_skill_mastery(signal: &LearnerSkillSignal) -> f64 {
     if signal.status == SkillStatus::Skipped {
         return 0.0;
     }
-    if signal.verified_mastery || signal.status == SkillStatus::Mastered {
-        return 0.95;
-    }
-    if signal.advanced {
-        return 0.72;
-    }
-    if signal.last_set_total > 0 {
+    let base = if signal.verified_mastery || signal.status == SkillStatus::Mastered {
+        0.95
+    } else if signal.advanced {
+        0.72
+    } else if signal.last_set_total > 0 {
         let last_ratio =
             (signal.last_independent_score as f64 / signal.last_set_total as f64).clamp(0.0, 1.0);
         let best_ratio =
             (signal.best_independent_score as f64 / signal.last_set_total as f64).clamp(0.0, 1.0);
-        let score = 0.15 + 0.65 * (0.65 * last_ratio + 0.35 * best_ratio);
-        return score.clamp(0.0, 0.80);
+        (0.15 + 0.65 * (0.65 * last_ratio + 0.35 * best_ratio)).clamp(0.0, 0.80)
+    } else {
+        match signal.status {
+            SkillStatus::InProgress => 0.20,
+            _ => 0.0,
+        }
+    };
+    if base <= 0.20 {
+        return base;
     }
-    match signal.status {
-        SkillStatus::InProgress => 0.20,
-        _ => 0.0,
+    let mut decayed = base;
+    if let Some(r) = signal
+        .memory_retrievability
+        .filter(|v| v.is_finite() && *v < 0.85)
+    {
+        let ratio = (r.clamp(0.0, 0.85)) / 0.85;
+        decayed *= 0.45 + 0.55 * ratio;
     }
+    if signal.memory_lapses > 0 {
+        decayed -= 0.03 * f64::from(signal.memory_lapses.min(5));
+    }
+    decayed.clamp(0.15, base)
 }
 
 pub fn frequency_factor(frequency_per_million: Option<f64>) -> f64 {
@@ -489,6 +578,9 @@ pub fn frequency_factor(frequency_per_million: Option<f64>) -> f64 {
 }
 
 pub fn level_proximity_factor(objective: &CurriculumObjective, active: QcLevel) -> f64 {
+    if objective.tags.iter().any(|t| t == "level:uncertain") {
+        return 0.0;
+    }
     let distance = (objective.qc_level.as_u8() as f64 - active.as_u8() as f64).abs();
     (1.0 - distance / 6.0).max(0.0)
 }
@@ -505,10 +597,14 @@ fn personal_relevance_factor(objective: &CurriculumObjective, interests: &[Strin
     if wanted.is_empty() {
         return 0.0;
     }
-    let matches = objective
-        .tags
+    let title_l = objective.title.to_lowercase();
+    let tag_set: HashSet<String> = objective.tags.iter().map(|t| t.to_lowercase()).collect();
+    let matches = wanted
         .iter()
-        .filter(|tag| wanted.contains(&tag.to_lowercase()))
+        .filter(|term| {
+            tag_set.contains(*term)
+                || (term.chars().count() >= 3 && title_l.contains(term.as_str()))
+        })
         .count();
     (matches as f64 / wanted.len() as f64).clamp(0.0, 1.0)
 }
@@ -595,6 +691,9 @@ pub fn evaluate_curriculum_graph_with_weights(
 
     let mut direct_mastery: HashMap<&str, (f64, usize)> = HashMap::new();
     for obj in &graph.objectives {
+        if matches!(obj.kind, ObjectiveKind::Lexeme | ObjectiveKind::Expression) {
+            continue;
+        }
         let values: Vec<f64> = obj
             .skill_ids
             .iter()
@@ -673,6 +772,12 @@ pub fn evaluate_curriculum_graph_with_weights(
                     blocked_by,
                     priority_score: factors.total,
                     priority_factors: factors,
+                    learner_evidence: objective_evidence(
+                        &obj.id,
+                        obj.kind,
+                        obj.skill_ids.iter().map(String::as_str),
+                        &signal_map,
+                    ),
                 },
             }
         })
@@ -784,6 +889,7 @@ pub struct StaticObjectiveState {
     pub blocked_by: Vec<&'static str>,
     pub priority_score: f64,
     pub priority_factors: PriorityFactors,
+    pub learner_evidence: ObjectiveEvidence,
 }
 
 /// Borrowed evaluation over the embedded static graph: no JSON parse and no
@@ -882,6 +988,7 @@ impl Serialize for CompactObjectiveView<'_> {
             out.serialize_field("blocked_by_count", &state.blocked_by.len())?;
         }
         out.serialize_field("priority_score", &state.priority_score)?;
+        out.serialize_field("learner_evidence", &state.learner_evidence)?;
         out.end()
     }
 }
@@ -1045,6 +1152,7 @@ impl Serialize for EvaluatedObjectiveView<'_> {
         out.serialize_field("blocked_by", &state.blocked_by)?;
         out.serialize_field("priority_score", &state.priority_score)?;
         out.serialize_field("priority_factors", &state.priority_factors)?;
+        out.serialize_field("learner_evidence", &state.learner_evidence)?;
         out.end()
     }
 }
@@ -1091,10 +1199,13 @@ fn embedded_personal_relevance(objective: &StaticObjective, wanted: &HashSet<Str
     if wanted.is_empty() {
         return 0.0;
     }
-    let matches = objective
-        .tags
+    let title_l = objective.title.to_lowercase();
+    let matches = wanted
         .iter()
-        .filter(|tag| wanted.contains(&tag.to_lowercase()))
+        .filter(|term| {
+            objective.tags.iter().any(|t| t.eq_ignore_ascii_case(term))
+                || (term.chars().count() >= 3 && title_l.contains(term.as_str()))
+        })
         .count();
     (matches as f64 / wanted.len() as f64).clamp(0.0, 1.0)
 }
@@ -1109,7 +1220,11 @@ fn embedded_score_priority(
 ) -> PriorityFactors {
     let frequency = frequency_factor(objective.frequency_per_million);
     let distance = (objective.qc_level.as_u8() as f64 - active_qc_level.as_u8() as f64).abs();
-    let level_proximity = (1.0 - distance / 6.0).max(0.0);
+    let level_proximity = if objective.tags.contains(&"level:uncertain") {
+        0.0
+    } else {
+        (1.0 - distance / 6.0).max(0.0)
+    };
     let communicative_utility = objective.kind.communicative_utility();
     let knowledge_gap = (1.0 - mastery_probability).clamp(0.0, 1.0);
     let centrality = prerequisite_centrality.clamp(0.0, 1.0);
@@ -1150,6 +1265,8 @@ pub fn evaluate_embedded_graph_with_weights(
     interests: &[String],
     weights: &PriorityWeights,
 ) -> EvaluatedGraph {
+    let signal_map: HashMap<&str, &LearnerSkillSignal> =
+        signals.iter().map(|s| (s.skill_id.as_str(), s)).collect();
     let skill_mastery: HashMap<&str, f64> = signals
         .iter()
         .map(|signal| (signal.skill_id.as_str(), estimate_skill_mastery(signal)))
@@ -1184,6 +1301,12 @@ pub fn evaluate_embedded_graph_with_weights(
         let mut sum = 0.0;
         let mut evidence_count = 0usize;
         for skill_id in objective.skill_ids {
+            if matches!(
+                objective.kind,
+                ObjectiveKind::Lexeme | ObjectiveKind::Expression
+            ) {
+                break;
+            }
             if skipped_skills.contains(*skill_id) {
                 continue;
             }
@@ -1244,6 +1367,12 @@ pub fn evaluate_embedded_graph_with_weights(
             blocked_by,
             priority_score: factors.total,
             priority_factors: factors,
+            learner_evidence: objective_evidence(
+                objective.id,
+                objective.kind,
+                objective.skill_ids.iter().copied(),
+                &signal_map,
+            ),
         };
         if matches!(
             state.status,

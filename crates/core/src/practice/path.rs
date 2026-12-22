@@ -1,11 +1,15 @@
 use crate::curriculum_graph::embedded_lexeme_skill_links;
 use crate::models::{CefrBand, TaskSequence};
-use crate::practice::engine::PracticeMemoryRecord;
+use crate::practice::engine::{
+    ActivePracticeSet, PracticeMemoryRecord, PracticeMode, ADVANCEMENT_MIN_INDEPENDENT_RATIO,
+    DELAYED_REVIEW_SET_SIZE,
+};
 use crate::practice::grader::strip_accents;
 use crate::practice::PracticeCurriculum;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 /// Normalizes text for deterministic matching: lowercase, no accents, tokens separated by spaces.
 pub fn normalize_key(text: &str) -> String {
@@ -48,7 +52,7 @@ fn meaningful_tokens(text: &str) -> HashSet<String> {
         .collect()
 }
 
-fn band_rank(band: CefrBand) -> u8 {
+pub fn band_rank(band: CefrBand) -> u8 {
     match band {
         CefrBand::A1 => 1,
         CefrBand::A2 => 2,
@@ -401,55 +405,99 @@ pub fn topic_tags_for_text(text: &str, profile_topics: &[String]) -> Vec<String>
     tags
 }
 
-fn lexeme_matches_token(token: &str, lexeme: &str) -> bool {
-    if token.chars().count() < 3 || lexeme.chars().count() < 3 {
-        return false;
-    }
-    if token == lexeme {
-        return true;
-    }
-    let stem = |s: &str| {
-        let mut value = s.to_string();
-        for suffix in ["eaux", "aux", "es", "s", "x"] {
-            if value.len() > suffix.len() + 3 && value.ends_with(suffix) {
-                value.truncate(value.len() - suffix.len());
-                break;
-            }
+fn stem_slice(s: &str) -> &str {
+    for suffix in ["eaux", "aux", "es", "s", "x"] {
+        if s.len() > suffix.len() + 3 && s.ends_with(suffix) {
+            return &s[..s.len() - suffix.len()];
         }
-        value
-    };
-    let a = stem(token);
-    let b = stem(lexeme);
-    a.chars().count() >= 4 && a == b
+    }
+    s
 }
 
 /// Graph lexemes or expressions appearing in a text, deterministic and duplicate-free.
 pub fn lexeme_tags_for_text(text: &str, lexemes: &[String]) -> Vec<String> {
     let normalized = normalize_key(text);
     let word_source = normalized.replace('\'', " ");
-    let raw_tokens: Vec<&str> = word_source
-        .split_whitespace()
-        .filter(|token| token.len() >= 3)
-        .collect();
+    let mut exact_tokens: HashSet<&str> = HashSet::new();
+    let mut stemmed_tokens: HashSet<&str> = HashSet::new();
+    for token in word_source.split_whitespace() {
+        if token.len() >= 3 && token.chars().count() >= 3 {
+            exact_tokens.insert(token);
+            let stemmed = stem_slice(token);
+            if stemmed.chars().count() >= 4 {
+                stemmed_tokens.insert(stemmed);
+            }
+        }
+    }
     let mut tags = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let padded = format!(" {normalized} ");
     for lexeme in lexemes {
+        if !seen.insert(lexeme.as_str()) {
+            continue;
+        }
         let normalized_lexeme = normalize_key(lexeme);
-        if normalized_lexeme.is_empty() || tags.iter().any(|tag| tag == lexeme) {
+        if normalized_lexeme.is_empty() {
             continue;
         }
         let matched = if normalized_lexeme.contains(' ') {
             padded.contains(&format!(" {normalized_lexeme} "))
+        } else if normalized_lexeme.chars().count() < 3 {
+            false
+        } else if exact_tokens.contains(normalized_lexeme.as_str()) {
+            true
         } else {
-            raw_tokens
-                .iter()
-                .any(|token| lexeme_matches_token(token, &normalized_lexeme))
+            let stemmed = stem_slice(&normalized_lexeme);
+            stemmed.chars().count() >= 4 && stemmed_tokens.contains(stemmed)
         };
         if matched {
             tags.push(lexeme.clone());
         }
     }
     tags
+}
+
+struct IndexedLexeme {
+    title: &'static str,
+    normalized: String,
+    padded_phrase: Option<String>,
+    stem: Option<String>,
+    first_skill: &'static str,
+    skills: &'static [&'static str],
+}
+
+fn embedded_lexeme_index() -> &'static [IndexedLexeme] {
+    static INDEX: OnceLock<Vec<IndexedLexeme>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut by_title: HashMap<&'static str, &'static str> = HashMap::new();
+        let raw: Vec<(&'static str, &'static [&'static str])> =
+            embedded_lexeme_skill_links().collect();
+        for &(title, skills) in &raw {
+            by_title
+                .entry(title)
+                .or_insert_with(|| skills.first().copied().unwrap_or(""));
+        }
+        raw.into_iter()
+            .map(|(title, skills)| {
+                let normalized = normalize_key(title);
+                let padded_phrase = normalized.contains(' ').then(|| format!(" {normalized} "));
+                let stem = if padded_phrase.is_none() && normalized.chars().count() >= 3 {
+                    let s = stem_slice(&normalized);
+                    (s.chars().count() >= 4).then(|| s.to_string())
+                } else {
+                    None
+                };
+                IndexedLexeme {
+                    title,
+                    normalized,
+                    padded_phrase,
+                    stem,
+                    first_skill: by_title.get(title).copied().unwrap_or(""),
+                    skills,
+                }
+            })
+            .collect()
+    })
 }
 
 /// Annotates a reading or clip with profile topic tags and matching embedded graph
@@ -461,27 +509,62 @@ pub fn annotate_content_with_graph(
 ) -> ContentTags {
     let combined = format!("{title} {text}");
     let topic_tags = topic_tags_for_text(&combined, profile_topics);
-    let graph_links: Vec<(&str, &[&str])> = embedded_lexeme_skill_links().collect();
-    let lexemes: Vec<String> = graph_links
+    let normalized = normalize_key(&combined);
+    let word_source = normalized.replace('\'', " ");
+    let mut exact_tokens: HashSet<&str> = HashSet::new();
+    let mut stemmed_tokens: HashSet<&str> = HashSet::new();
+    for token in word_source.split_whitespace() {
+        if token.len() >= 3 && token.chars().count() >= 3 {
+            exact_tokens.insert(token);
+            let stemmed = stem_slice(token);
+            if stemmed.chars().count() >= 4 {
+                stemmed_tokens.insert(stemmed);
+            }
+        }
+    }
+    let padded = format!(" {normalized} ");
+
+    let index = embedded_lexeme_index();
+    let mut matched_entries: Vec<&IndexedLexeme> = Vec::new();
+    let mut seen_titles: HashSet<&'static str> = HashSet::new();
+    let mut matched_norm: HashSet<&str> = HashSet::new();
+    for entry in index {
+        if entry.normalized.is_empty() {
+            continue;
+        }
+        let is_match = if let Some(ref phrase) = entry.padded_phrase {
+            padded.contains(phrase.as_str())
+        } else if entry.normalized.chars().count() < 3 {
+            false
+        } else if exact_tokens.contains(entry.normalized.as_str()) {
+            true
+        } else {
+            entry
+                .stem
+                .as_deref()
+                .is_some_and(|s| stemmed_tokens.contains(s))
+        };
+        if is_match {
+            matched_norm.insert(entry.normalized.as_str());
+            if seen_titles.insert(entry.title) {
+                matched_entries.push(entry);
+            }
+        }
+    }
+
+    matched_entries.sort_by_key(|entry| entry.first_skill);
+    let lexeme_tags: Vec<String> = matched_entries
         .iter()
-        .map(|(title, _)| (*title).to_string())
+        .map(|entry| entry.title.to_string())
         .collect();
-    let mut lexeme_tags = lexeme_tags_for_text(&combined, &lexemes);
-    lexeme_tags.sort_by_key(|tag| {
-        graph_links
-            .iter()
-            .find(|(title, _)| *title == tag)
-            .and_then(|(_, skills)| skills.first().copied())
-            .unwrap_or("")
-            .to_string()
-    });
-    let matched_norm: HashSet<String> = lexeme_tags.iter().map(|tag| normalize_key(tag)).collect();
+
     let mut skill_ids: Vec<String> = Vec::new();
-    for (lexeme_title, skills) in &graph_links {
-        if matched_norm.contains(&normalize_key(lexeme_title)) {
-            for skill in *skills {
-                if !skill_ids.iter().any(|existing| existing == skill) {
-                    skill_ids.push((*skill).to_string());
+    let mut seen_skills: HashSet<&'static str> = HashSet::new();
+    for entry in index {
+        if matched_norm.contains(entry.normalized.as_str()) {
+            for &skill in entry.skills {
+                if seen_skills.insert(skill) {
+                    skill_ids.push(skill.to_string());
                 }
             }
         }
@@ -624,6 +707,206 @@ pub struct RecallQueueItem {
     pub source_id: Option<String>,
 }
 
+/// Learner-facing action kinds shared by the Home payload and browser executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NextActionKind {
+    Resume,
+    Warmup,
+    Listening,
+    Reading,
+    Speaking,
+    Source,
+    Practice,
+}
+
+/// Closed reason codes for a recommended listening action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListeningReason {
+    Due,
+    Segmentation,
+    Path,
+}
+
+/// Small execution metadata for one recommended action; never embed content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextAction {
+    pub kind: NextActionKind,
+    pub action_id: String,
+    pub target_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_skill_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PracticeMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub familiar: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ListeningReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_ms: Option<u64>,
+}
+
+/// The listening candidate metadata needed by the shared selector.
+#[derive(Debug, Clone, Copy)]
+pub struct ListeningActionRef<'a> {
+    pub skill_id: &'a str,
+    pub clip_id: &'a str,
+    pub reason: ListeningReason,
+}
+
+/// Server-owned state used to rank the existing primary action policy.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NextActionInput<'a> {
+    pub active_set: Option<&'a ActivePracticeSet>,
+    pub current_skill_id: &'a str,
+    pub all_skills_done: bool,
+    pub ordered_recall: &'a [RecallQueueItem],
+    pub listening: Option<ListeningActionRef<'a>>,
+    /// Unread passage and reviewed source awaiting oral transfer, respectively.
+    pub reading_id: Option<&'a str>,
+    pub speaking_ref: Option<&'a str>,
+    pub source_item_id: Option<&'a str>,
+    pub last_set: Option<(u32, u32)>,
+}
+
+const RECALL_OPENER_BUDGET_MS: u64 = 180_000;
+const ALL_DONE_PRACTICE_SKILL_ID: &str = "ep4_s3_timetable_appointment_task";
+
+fn next_action(
+    kind: NextActionKind,
+    action_id: String,
+    target_id: String,
+    skill_id: Option<String>,
+) -> NextAction {
+    NextAction {
+        kind,
+        action_id,
+        target_id,
+        skill_id,
+        target_skill_id: None,
+        mode: None,
+        familiar: None,
+        reason: None,
+        max_items: None,
+        budget_ms: None,
+    }
+}
+
+/// Rank ID-only primary actions while leaving device-local eligibility to the browser.
+pub fn rank_next_actions(input: &NextActionInput<'_>) -> Vec<NextAction> {
+    if let Some(set) = input.active_set {
+        let mut action = next_action(
+            NextActionKind::Resume,
+            format!("resume:{}", set.set_id),
+            set.set_id.clone(),
+            Some(set.skill_id.clone()),
+        );
+        action.target_skill_id = Some(set.skill_id.clone());
+        action.mode = Some(set.mode);
+        return vec![action];
+    }
+
+    let mut actions = Vec::with_capacity(6);
+    if let Some(item) = input
+        .ordered_recall
+        .iter()
+        .find(|item| item.kind != RecallKind::ChatFocus)
+    {
+        let practice_skill = item
+            .skill_id
+            .clone()
+            .unwrap_or_else(|| input.current_skill_id.to_string());
+        let (target_id, mode, target_skill_id) = if item.kind == RecallKind::PracticeReview {
+            (
+                format!("practice-group:{practice_skill}"),
+                Some(PracticeMode::DelayedReview),
+                Some(practice_skill),
+            )
+        } else {
+            (item.id.clone(), None, item.skill_id.clone())
+        };
+        let mut action = next_action(
+            NextActionKind::Warmup,
+            format!("warmup:{target_id}"),
+            target_id,
+            Some(input.current_skill_id.to_string()),
+        );
+        action.target_skill_id = target_skill_id;
+        action.mode = mode;
+        action.max_items = Some(DELAYED_REVIEW_SET_SIZE);
+        action.budget_ms = Some(RECALL_OPENER_BUDGET_MS);
+        actions.push(action);
+    }
+
+    let focused = input.last_set.is_some_and(|(correct, total)| {
+        total > 1 && f64::from(correct) < f64::from(total) * ADVANCEMENT_MIN_INDEPENDENT_RATIO
+    });
+    if !input.all_skills_done {
+        let listening = input
+            .listening
+            .filter(|l| l.skill_id == input.current_skill_id);
+        let listen = |l: ListeningActionRef<'_>| {
+            let mut action = next_action(
+                NextActionKind::Listening,
+                format!("listening:{}", l.clip_id),
+                l.clip_id.to_owned(),
+                Some(l.skill_id.to_owned()),
+            );
+            action.reason = Some(l.reason);
+            action
+        };
+        if let Some(l) = listening.filter(|l| l.reason != ListeningReason::Path) {
+            actions.push(listen(l));
+        }
+        // Protect correction of a weak set from being displaced by new material.
+        if !focused {
+            for (kind, prefix, target) in [
+                (NextActionKind::Speaking, "speaking", input.speaking_ref),
+                (NextActionKind::Reading, "reading", input.reading_id),
+                (NextActionKind::Source, "source", input.source_item_id),
+            ] {
+                if let Some(id) = target {
+                    actions.push(next_action(
+                        kind,
+                        format!("{prefix}:{id}"),
+                        id.to_owned(),
+                        Some(input.current_skill_id.to_owned()),
+                    ));
+                }
+            }
+            if let Some(l) = listening.filter(|l| l.reason == ListeningReason::Path) {
+                actions.push(listen(l));
+            }
+        }
+    }
+
+    let (target_skill_id, mode) = if input.all_skills_done {
+        (ALL_DONE_PRACTICE_SKILL_ID, PracticeMode::MoreReps)
+    } else if focused {
+        (input.current_skill_id, PracticeMode::Targeted)
+    } else {
+        (input.current_skill_id, PracticeMode::Standard)
+    };
+    let mut practice = next_action(
+        NextActionKind::Practice,
+        format!("practice:{target_skill_id}"),
+        target_skill_id.to_string(),
+        Some(input.current_skill_id.to_string()),
+    );
+    practice.target_skill_id = Some(target_skill_id.to_string());
+    practice.mode = Some(mode);
+    if input.all_skills_done {
+        practice.familiar = Some(true);
+    }
+    actions.push(practice);
+    actions
+}
+
 /// Only adapt to delayed evidence after five unaided observations. Sparse or
 /// mixed evidence changes nothing; poor evidence earns at most six hours.
 pub fn evidence_boost(samples: u32, recalled: u32) -> i64 {
@@ -693,7 +976,8 @@ pub fn order_recall_queue(
     sorted.sort_by_cached_key(|item| {
         let due = item.due_at.parse::<DateTime<Utc>>().unwrap_or(now);
         let card = match item.kind {
-            RecallKind::SavedPhrase | RecallKind::ChatFocus => None,
+            RecallKind::ChatFocus => None,
+            RecallKind::SavedPhrase => by_exercise.get(item.id.as_str()).copied(),
             _ => item
                 .id
                 .split_once(':')

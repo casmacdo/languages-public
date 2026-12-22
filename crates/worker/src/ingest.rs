@@ -1,23 +1,18 @@
-use crate::{db, oauth};
+use crate::{db, oauth, unauthorized};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
 use tutor_core::models::{
     clip_r2_key, CurriculumIngestBatch, DailyPlanPutRequest, FsrsWeightsPutRequest,
     IngestEpisodeRequest, IngestEpisodeResponse, Provenance, PruneRequest, PruneResponse,
     SeedPayload, SeedResponse,
 };
-use tutor_core::practice::{PracticeEpisode, PracticeSkill, TaskType};
+use tutor_core::practice::{is_immutable_clip_id, private_pack::PrivatePracticePack};
 use tutor_core::provenance::validate_human_provenance;
 use tutor_core::taxonomy::{Authorship, DistributionScope};
-use worker::{HttpMetadata, Request, Response, Result, RouteContext};
+use worker::{Conditional, HttpMetadata, Request, Response, Result, RouteContext};
 
 const MAX_CLIP_UPLOAD_BYTES: usize = 4 * 1024 * 1024; // 4 MB safety cap
-
-fn unauthorized() -> Result<Response> {
-    Ok(Response::from_json(&json!({ "error": "Unauthorized" }))?.with_status(401))
-}
 
 pub fn is_valid_clip_id(id: &str) -> bool {
     !id.is_empty()
@@ -106,20 +101,72 @@ pub async fn handle_put_clip(mut req: Request, ctx: RouteContext<()>) -> Result<
     let r2_key = clip_r2_key(&clip_id);
     let byte_size = bytes.len() as u64;
     let bucket = ctx.env.bucket("CLIPS")?;
+    let metadata = || HttpMetadata {
+        content_type: Some("audio/ogg".to_string()),
+        cache_control: Some("public, max-age=31536000, immutable".to_string()),
+        ..Default::default()
+    };
+
+    if is_immutable_clip_id(&clip_id) {
+        // An explicit version is a content identity. Only a byte-identical
+        // retry may reuse it; a changed recording requires a new version.
+        if let Some(existing) = bucket.get(&r2_key).execute().await? {
+            let Some(body) = existing.body() else {
+                return Response::error("Existing clip body unavailable", 503);
+            };
+            if body.bytes().await? != bytes {
+                return Response::error(
+                    "Versioned clip already exists with different content",
+                    409,
+                );
+            }
+            return clip_upload_response(clip_id, r2_key, byte_size, true);
+        }
+        let expected = bytes.clone();
+        let created = bucket
+            .put(&r2_key, bytes)
+            .http_metadata(metadata())
+            .only_if(Conditional {
+                etag_does_not_match: Some("*".to_string()),
+                ..Default::default()
+            })
+            .execute()
+            .await?;
+        if created.is_some() {
+            return clip_upload_response(clip_id, r2_key, byte_size, false);
+        }
+        // Another writer won the create race. Accept only identical bytes.
+        let Some(existing) = bucket.get(&r2_key).execute().await? else {
+            return Response::error("Clip upload conflict", 409);
+        };
+        let Some(body) = existing.body() else {
+            return Response::error("Existing clip body unavailable", 503);
+        };
+        if body.bytes().await? != expected {
+            return Response::error("Versioned clip already exists with different content", 409);
+        }
+        return clip_upload_response(clip_id, r2_key, byte_size, true);
+    }
     bucket
         .put(&r2_key, bytes)
-        .http_metadata(HttpMetadata {
-            content_type: Some("audio/ogg".to_string()),
-            cache_control: Some("public, max-age=31536000, immutable".to_string()),
-            ..Default::default()
-        })
+        .http_metadata(metadata())
         .execute()
         .await?;
 
+    clip_upload_response(clip_id, r2_key, byte_size, false)
+}
+
+fn clip_upload_response(
+    clip_id: String,
+    r2_audio_key: String,
+    byte_size: u64,
+    reused: bool,
+) -> Result<Response> {
     Response::from_json(&json!({
         "clip_id": clip_id,
-        "r2_audio_key": r2_key,
-        "byte_size": byte_size
+        "r2_audio_key": r2_audio_key,
+        "byte_size": byte_size,
+        "reused": reused
     }))
 }
 
@@ -288,14 +335,6 @@ pub async fn handle_post_curriculum(mut req: Request, ctx: RouteContext<()>) -> 
     }))
 }
 
-#[derive(Deserialize)]
-pub struct PrivatePracticePackPutRequest {
-    pack_id: String,
-    title: String,
-    episodes: Vec<PracticeEpisode>,
-    skills: Vec<PracticeSkill>,
-}
-
 pub async fn handle_put_private_practice(
     mut req: Request,
     ctx: RouteContext<()>,
@@ -304,54 +343,14 @@ pub async fn handle_put_private_practice(
         return unauthorized();
     }
     let body = req.text().await?;
-    let payload: PrivatePracticePackPutRequest = match serde_json::from_str(&body) {
+    let payload: PrivatePracticePack = match serde_json::from_str(&body) {
         Ok(p) => p,
-        Err(e) => return Response::error(format!("Invalid private practice payload: {e}"), 400),
+        Err(_) => return Response::error("Invalid private practice payload", 400),
     };
-    if payload.pack_id.trim().is_empty() || payload.title.trim().is_empty() {
-        return Response::error("pack_id and title must be non-empty", 400);
-    }
-
-    let mut ep_keys = HashSet::new();
-    for ep in &payload.episodes {
-        if !ep_keys.insert((ep.cefr_band, ep.episode)) {
-            return Response::error(
-                format!("Duplicate episode ({:?}, {})", ep.cefr_band, ep.episode),
-                400,
-            );
-        }
-    }
-
-    let mut skill_ids = HashSet::new();
-    let mut total_exercises = 0usize;
-    for sk in &payload.skills {
-        if !skill_ids.insert(sk.id.as_str()) {
-            return Response::error(format!("Duplicate skill_id: {}", sk.id), 400);
-        }
-        if sk.exercises.len() < 10 {
-            return Response::error(format!("Skill {} must have >= 10 exercises", sk.id), 400);
-        }
-        let challenge_count = sk
-            .exercises
-            .iter()
-            .filter(|e| {
-                e.effective_task_type() == TaskType::IndependentSentence
-                    || (sk.id.starts_with("sofad_cxn2_")
-                        && e.effective_feature_tag() == "dictation"
-                        && e.prompt_audio.is_some())
-            })
-            .count();
-        if challenge_count < 2 {
-            return Response::error(
-                format!(
-                    "Skill {} needs two sentence prompts or SOFAD dictations",
-                    sk.id
-                ),
-                400,
-            );
-        }
-        total_exercises += sk.exercises.len();
-    }
+    let total_exercises = match payload.validate() {
+        Ok(total) => total,
+        Err(message) => return Response::error(message, 400),
+    };
 
     let episodes_json = serde_json::to_string(&payload.episodes)
         .map_err(|e| worker::Error::RustError(e.to_string()))?;

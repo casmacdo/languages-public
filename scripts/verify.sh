@@ -15,5 +15,6 @@ run cargo test -p core --test demo_smoke
 run cargo check -p core --target wasm32-unknown-unknown
 run cargo check -p french-worker --target wasm32-unknown-unknown
 run python3 scripts/test_public_demo.py
+run python3 scripts/test_content_registry.py
 run python3 ml/test_acoustic.py
 echo "Public repository verification passed."

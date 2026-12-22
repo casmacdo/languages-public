@@ -308,6 +308,8 @@ pub struct LearnerProfile {
     pub track_mode: TrackMode,
     #[serde(default = "default_daily_chunk_budget")]
     pub daily_chunk_budget: u32,
+    #[serde(default)]
+    pub strict_publisher_only: bool,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -548,6 +550,15 @@ pub struct PlayerDailyResponse {
 
 // --- Ingest API DTOs ---
 
+/// Text-free, privacy-safe review event used to fit personalized FSRS-6 weights
+/// across active practice, podcast listening drills, and content recall.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsrsReviewLog {
+    pub card_key: String,
+    pub computed_grade: u8,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IngestStateResponse {
     pub profile: Option<LearnerProfile>,
@@ -557,6 +568,8 @@ pub struct IngestStateResponse {
     pub user_progress: Vec<UserProgress>,
     pub recent_error_log: Vec<ErrorLogEntry>,
     pub turn_logs: Vec<TurnLog>,
+    #[serde(default)]
+    pub practice_review_logs: Vec<FsrsReviewLog>,
     pub media_sources: Vec<MediaSource>,
     pub media_clips: Vec<MediaClip>,
     pub clip_items: Vec<ClipItemLink>,

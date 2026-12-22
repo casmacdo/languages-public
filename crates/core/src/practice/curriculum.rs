@@ -1,10 +1,15 @@
 use crate::practice::{PracticeCurriculum, PracticeExercise, PracticeSkill, TimetableCalendar};
+use std::sync::OnceLock;
 
 const A2_EP1_4_JSON: &str = include_str!("../../data/practice_pack.json");
 
 pub fn load_practice_curriculum() -> PracticeCurriculum {
-    serde_json::from_str(A2_EP1_4_JSON)
-        .expect("embedded practice_pack.json must deserialize cleanly")
+    static BASE: OnceLock<PracticeCurriculum> = OnceLock::new();
+    BASE.get_or_init(|| {
+        serde_json::from_str(A2_EP1_4_JSON)
+            .expect("embedded practice_pack.json must deserialize cleanly")
+    })
+    .clone()
 }
 
 pub fn find_skill<'a>(
